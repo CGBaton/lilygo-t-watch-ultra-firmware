@@ -1,0 +1,28 @@
+# PlatformIO
+.pio/
+.pioenvs/
+.piolibdeps/
+
+# Editors / IDE
+.vscode/
+.idea/
+*.code-workspace
+
+# Build artifacts
+*.bin
+*.elf
+*.map
+*.o
+*.d
+*.a
+*.hex
+*.sconsign*
+
+# OS & temporary files
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.bak
+*.tmp
+*.swp
+*~
