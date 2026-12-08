@@ -89,6 +89,19 @@ private:
     void logParsedWidgets() const;
     int  widgetAtPoint(int px, int py) const;
     void fireWidget(Widget &w);
+    // Chrome hit zones (header/footer) — must work on TAP and RELEASE after DRAG press-capture
+    enum class Chrome : int8_t {
+        NONE = 0,
+        ESC,
+        RELOAD,
+        UP,
+        DOWN
+    };
+    Chrome chromeAtPoint(int px, int py) const;
+    bool fireChrome(Chrome chrome); // true = leave HTML CTRL (ESC)
+    int  pageStep() const;
+    int  maxScrollY() const;
+    void clearPressState();
     static void stripTagsToText(const char *src, char *dst, size_t dstCap);
 
     static bool looksLikeCgbControl(const char *html, size_t len, bool looseDetect);
@@ -116,6 +129,7 @@ private:
     int8_t   _dragSliderIdx = -1;
     int8_t   _heldBtnIdx = -1;
     int8_t   _pressIdx = -1;         // widget under finger-down
+    Chrome   _chromePress = Chrome::NONE; // ESC/RELOAD/UP/DOWN under finger-down
     bool     _pressConsumed = false; // scroll/slider took the gesture
     uint32_t _lastSliderTxMs = 0;
     int8_t   _inputIdx = -1;

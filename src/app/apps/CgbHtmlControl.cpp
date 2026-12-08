@@ -36,6 +36,13 @@ static constexpr int kViewportBot = 438;
 static constexpr int kViewportH   = kViewportBot - kViewportTop;
 static constexpr uint32_t kSliderThrottleMs = 80;
 
+// Match render() chrome geometry (fat-finger padding around drawn buttons)
+static constexpr int kEscX = 10,  kEscY = 10,  kEscW = 86,  kEscH = 52;
+static constexpr int kReloadX = 292, kReloadY = 10, kReloadW = 110, kReloadH = 52;
+static constexpr int kUpX = 14,   kUpY = 440, kUpW = 128, kUpH = 52;
+static constexpr int kDownX = 268, kDownY = 440, kDownW = 128, kDownH = 52;
+static constexpr int kPageX = 148, kPageY = 440, kPageW = 114, kPageH = 52;
+
 static bool hitRect(int px, int py, int x, int y, int w, int h) {
     return px >= x && px < (x + w) && py >= y && py < (y + h);
 }
@@ -306,6 +313,7 @@ void CgbHtmlControl::reset() {
     _dragSliderIdx = -1;
     _heldBtnIdx = -1;
     _pressIdx = -1;
+    _chromePress = Chrome::NONE;
     _pressConsumed = false;
     _inputIdx = -1;
     _draft[0] = '\0';
@@ -995,6 +1003,26 @@ void CgbHtmlControl::applySliderFromX(Widget &w, int touchX, bool forceSend) {
     }
 }
 
+int CgbHtmlControl::maxScrollY() const {
+    return (_contentHeight > kViewportH) ? (_contentHeight - kViewportH) : 0;
+}
+
+int CgbHtmlControl::pageStep() const {
+    // One viewport page; keep at least 120 so tiny overflow still advances
+    int step = kViewportH - 24;
+    if (step < 120) step = 120;
+    return step;
+}
+
+void CgbHtmlControl::clearPressState() {
+    _dragSliderIdx = -1;
+    _heldBtnIdx = -1;
+    _pressIdx = -1;
+    _chromePress = Chrome::NONE;
+    _pressConsumed = false;
+    _dragScrollLastY = -1;
+}
+
 int CgbHtmlControl::widgetAtPoint(int px, int py) const {
     if (py < kViewportTop || py >= kViewportBot) return -1;
     for (int i = 0; i < _widgetCount; ++i) {
@@ -1008,6 +1036,71 @@ int CgbHtmlControl::widgetAtPoint(int px, int py) const {
         if (hit) return i;
     }
     return -1;
+}
+
+CgbHtmlControl::Chrome CgbHtmlControl::chromeAtPoint(int px, int py) const {
+    if (hitRect(px, py, kEscX, kEscY, kEscW, kEscH)) return Chrome::ESC;
+    if (hitRect(px, py, kReloadX, kReloadY, kReloadW, kReloadH)) return Chrome::RELOAD;
+    if (maxScrollY() > 0) {
+        if (hitRect(px, py, kUpX, kUpY, kUpW, kUpH)) return Chrome::UP;
+        if (hitRect(px, py, kDownX, kDownY, kDownW, kDownH)) return Chrome::DOWN;
+        // Center page label also pages down (discoverable tap target)
+        if (hitRect(px, py, kPageX, kPageY, kPageW, kPageH)) return Chrome::DOWN;
+    }
+    return Chrome::NONE;
+}
+
+bool CgbHtmlControl::fireChrome(Chrome chrome) {
+    switch (chrome) {
+        case Chrome::ESC:
+            Serial.println("[HTML] chrome ESC");
+            close();
+            return true;
+        case Chrome::RELOAD: {
+            Serial.printf("[HTML] chrome RELOAD host=%s\n", _host);
+            copyTrunc(_toast, sizeof(_toast), "RELOAD...");
+            _toastUntilMs = millis() + 1200;
+            _dirty = true;
+            char hostCopy[24];
+            copyTrunc(hostCopy, sizeof(hostCopy), _host);
+            bool ok = fetchFromSoftAp(hostCopy, true);
+            if (ok) {
+                copyTrunc(_toast, sizeof(_toast), "RELOADED");
+                _toastUntilMs = millis() + 900;
+                Serial.printf("[HTML] RELOAD OK widgets=%d contentH=%d\n",
+                              _widgetCount, _contentHeight);
+            } else {
+                char msg[32];
+                snprintf(msg, sizeof(msg), "%s", _lastError[0] ? _lastError : "RELOAD FAIL");
+                copyTrunc(_toast, sizeof(_toast), msg);
+                _toastUntilMs = millis() + 1800;
+                Serial.printf("[HTML] RELOAD FAIL err=%s http=%d\n",
+                              _lastError, _lastHttpCode);
+            }
+            _dirty = true;
+            return false;
+        }
+        case Chrome::UP: {
+            int maxS = maxScrollY();
+            int before = _scrollY;
+            _scrollY -= pageStep();
+            if (_scrollY < 0) _scrollY = 0;
+            _dirty = true;
+            Serial.printf("[HTML] chrome UP scroll %d -> %d (max=%d)\n", before, _scrollY, maxS);
+            return false;
+        }
+        case Chrome::DOWN: {
+            int maxS = maxScrollY();
+            int before = _scrollY;
+            _scrollY += pageStep();
+            if (_scrollY > maxS) _scrollY = maxS;
+            _dirty = true;
+            Serial.printf("[HTML] chrome DOWN scroll %d -> %d (max=%d)\n", before, _scrollY, maxS);
+            return false;
+        }
+        default:
+            return false;
+    }
 }
 
 void CgbHtmlControl::fireWidget(Widget &w) {
@@ -1121,11 +1214,20 @@ bool CgbHtmlControl::handleKeyboardTouch(const TouchEvent &ev) {
 bool CgbHtmlControl::handleControlTouch(const TouchEvent &ev) {
     // --- DRAG (HW emits DRAG on finger-down and moves) ---
     if (ev.type == GestureType::DRAG) {
-        // Capture press target on first sample of this gesture
-        if (_pressIdx < 0 && _dragSliderIdx < 0) {
-            _pressIdx = static_cast<int8_t>(widgetAtPoint(ev.startX, ev.startY));
+        // Capture chrome OR widget on first sample — chrome must win so footer/header
+        // taps aren't lost when lift becomes RELEASE instead of TAP.
+        if (_chromePress == Chrome::NONE && _pressIdx < 0 && _dragSliderIdx < 0) {
+            _chromePress = chromeAtPoint(ev.startX, ev.startY);
+            _pressIdx = (_chromePress == Chrome::NONE)
+                            ? static_cast<int8_t>(widgetAtPoint(ev.startX, ev.startY))
+                            : static_cast<int8_t>(-1);
             _pressConsumed = false;
             _dragScrollLastY = -1;
+        }
+
+        // Chrome press: never steal into slider/scroll; wait for TAP/RELEASE
+        if (_chromePress != Chrome::NONE) {
+            return false;
         }
 
         // Locked slider drag: horizontal motion always adjusts value, never exits
@@ -1138,10 +1240,8 @@ bool CgbHtmlControl::handleControlTouch(const TouchEvent &ev) {
         const int dx = ev.x - ev.startX;
         const int dy = ev.y - ev.startY;
 
-        // Start slider capture: press on slider OR horizontal-dominant move over slider
         if (_pressIdx >= 0 && _pressIdx < _widgetCount &&
             _widgets[_pressIdx].type == WidgetType::SLIDER) {
-            // Any meaningful move on a slider locks to slider (incl. horizontal swipe)
             if (abs(dx) >= 8 || abs(dy) >= 8) {
                 _dragSliderIdx = _pressIdx;
                 _pressConsumed = true;
@@ -1150,8 +1250,8 @@ bool CgbHtmlControl::handleControlTouch(const TouchEvent &ev) {
             }
         }
 
-        // Vertical-only scroll (must dominate horizontal so slider/swipes don't steal)
-        int maxScroll = (_contentHeight > kViewportH) ? (_contentHeight - kViewportH) : 0;
+        // Vertical-only content scroll (not when chrome was pressed)
+        int maxScroll = maxScrollY();
         if (maxScroll > 0 && abs(dy) >= 18 && abs(dy) > (abs(dx) * 3) / 2) {
             int prevY = (_dragScrollLastY >= 0) ? _dragScrollLastY : ev.startY;
             int dyFinger = ev.y - prevY;
@@ -1159,7 +1259,7 @@ bool CgbHtmlControl::handleControlTouch(const TouchEvent &ev) {
             if (_scrollY < 0) _scrollY = 0;
             if (_scrollY > maxScroll) _scrollY = maxScroll;
             _dragScrollLastY = ev.y;
-            _pressConsumed = true; // don't fire button after scroll
+            _pressConsumed = true;
             _dirty = true;
             return false;
         }
@@ -1174,38 +1274,47 @@ bool CgbHtmlControl::handleControlTouch(const TouchEvent &ev) {
         } else if (_pressIdx >= 0 && _pressIdx < _widgetCount &&
                    _widgets[_pressIdx].type == WidgetType::SLIDER) {
             applySliderFromX(_widgets[_pressIdx], ev.x, true);
+        } else if (!_pressConsumed && _chromePress != Chrome::NONE) {
+            // Slight horizontal jitter on RELOAD/UP/DOWN still counts as chrome tap
+            bool leave = fireChrome(_chromePress);
+            clearPressState();
+            return leave;
         }
-        _dragSliderIdx = -1;
-        _pressIdx = -1;
-        _pressConsumed = false;
-        _dragScrollLastY = -1;
-        return false; // stay in HTML CTRL — exit only via ESC
+        clearPressState();
+        return false;
     }
 
     if (ev.type == GestureType::SWIPE_UP || ev.type == GestureType::SWIPE_DOWN) {
-        int maxScroll = (_contentHeight > kViewportH) ? (_contentHeight - kViewportH) : 0;
+        // Footer chrome press beats content swipe (paging buttons)
+        if (!_pressConsumed && _chromePress != Chrome::NONE) {
+            bool leave = fireChrome(_chromePress);
+            clearPressState();
+            return leave;
+        }
+        int maxScroll = maxScrollY();
         if (maxScroll > 0) {
             if (ev.type == GestureType::SWIPE_UP) {
-                _scrollY += 200;
+                _scrollY += pageStep();
                 if (_scrollY > maxScroll) _scrollY = maxScroll;
             } else {
-                _scrollY -= 200;
+                _scrollY -= pageStep();
                 if (_scrollY < 0) _scrollY = 0;
             }
             _dirty = true;
+            Serial.printf("[HTML] swipe scrollY=%d max=%d\n", _scrollY, maxScroll);
         }
-        _dragSliderIdx = -1;
-        _pressIdx = -1;
-        _pressConsumed = false;
-        _dragScrollLastY = -1;
+        clearPressState();
         return false;
     }
 
     if (ev.type == GestureType::RELEASE) {
+        bool leave = false;
         if (_dragSliderIdx >= 0 && _dragSliderIdx < _widgetCount) {
             applySliderFromX(_widgets[_dragSliderIdx], ev.x, true);
+        } else if (!_pressConsumed && _chromePress != Chrome::NONE) {
+            // Root cause of dead RELOAD/UP/DOWN: slight move → RELEASE, chrome was TAP-only
+            leave = fireChrome(_chromePress);
         } else if (!_pressConsumed && _pressIdx >= 0 && _pressIdx < _widgetCount) {
-            // Finger-down was DRAG; release without much move → treat as tap
             Widget &w = _widgets[_pressIdx];
             if (w.type == WidgetType::BUTTON || w.type == WidgetType::TOGGLE ||
                 w.type == WidgetType::TEXTIN) {
@@ -1214,47 +1323,20 @@ bool CgbHtmlControl::handleControlTouch(const TouchEvent &ev) {
                 applySliderFromX(w, ev.x, true);
             }
         }
-        _dragSliderIdx = -1;
-        _heldBtnIdx = -1;
-        _pressIdx = -1;
-        _pressConsumed = false;
-        _dragScrollLastY = -1;
-        return false;
+        clearPressState();
+        return leave;
     }
 
     if (ev.type != GestureType::TAP) return false;
 
-    // ESC — only way to leave HTML CTRL (besides RELOAD staying in-app)
-    if (hitRect(ev.x, ev.y, 10, 10, 90, 56)) {
-        close();
-        return true;
+    // Prefer finger-down chrome/widget so drift still hits the intended control
+    Chrome chrome = (_chromePress != Chrome::NONE) ? _chromePress : chromeAtPoint(ev.x, ev.y);
+    if (chrome != Chrome::NONE && !_pressConsumed) {
+        bool leave = fireChrome(chrome);
+        clearPressState();
+        return leave;
     }
 
-    // REFRESH
-    if (hitRect(ev.x, ev.y, 304, 10, 98, 56)) {
-        fetchFromSoftAp(_host, true);
-        _dirty = true;
-        _pressIdx = -1;
-        return false;
-    }
-
-    int maxScroll = (_contentHeight > kViewportH) ? (_contentHeight - kViewportH) : 0;
-    if (maxScroll > 0 && ev.y >= 440) {
-        if (hitRect(ev.x, ev.y, 18, 442, 120, 48)) {
-            _scrollY -= 200;
-            if (_scrollY < 0) _scrollY = 0;
-            _dirty = true;
-            return false;
-        }
-        if (hitRect(ev.x, ev.y, 272, 442, 120, 48) || hitRect(ev.x, ev.y, 150, 442, 110, 48)) {
-            _scrollY += 200;
-            if (_scrollY > maxScroll) _scrollY = maxScroll;
-            _dirty = true;
-            return false;
-        }
-    }
-
-    // Prefer finger-down target (set on first DRAG) so slight drift still fires
     int idx = (_pressIdx >= 0) ? static_cast<int>(_pressIdx) : widgetAtPoint(ev.x, ev.y);
     if (idx < 0) idx = widgetAtPoint(ev.x, ev.y);
     if (idx >= 0 && !_pressConsumed) {
@@ -1280,10 +1362,7 @@ bool CgbHtmlControl::handleControlTouch(const TouchEvent &ev) {
             fireWidget(w);
         }
     }
-    _dragSliderIdx = -1;
-    _pressIdx = -1;
-    _pressConsumed = false;
-    _dragScrollLastY = -1;
+    clearPressState();
     return false;
 }
 
@@ -1336,15 +1415,20 @@ void CgbHtmlControl::render(Canvas &c, const ColorTheme &theme) {
     c.drawHLine(16, 68, 378, dim);
 
     c.fillRect(0, kViewportBot, c.width(), c.height() - kViewportBot, 0x0000);
-    int maxScroll = (_contentHeight > kViewportH) ? (_contentHeight - kViewportH) : 0;
+    int maxScroll = maxScrollY();
     if (maxScroll > 0) {
         c.fillChamferRect(18, 444, 120, 44, 6, dark);
         c.drawChamferRect(18, 444, 120, 44, 6, 1, (_scrollY > 0) ? pri : dim);
         c.drawTextCentered(78, 459, "UP", 2, (_scrollY > 0) ? pri : dim, 1);
 
-        // Visible page position + total widget count (e.g. 2/7)
-        int page = (_scrollY / 180) + 1;
-        int pages = (maxScroll / 180) + 1;
+        // Page index from viewport-sized steps (matches UP/DOWN / swipe paging)
+        const int step = pageStep();
+        int pages = (_contentHeight + step - 1) / step;
+        if (pages < 2) pages = 2; // scrollable ⇒ at least 2 pages in the footer
+        int page = (_scrollY / step) + 1;
+        if (_scrollY >= maxScroll) page = pages;
+        if (page < 1) page = 1;
+        if (page > pages) page = pages;
         char posBuf[20];
         snprintf(posBuf, sizeof(posBuf), "%d/%d  %dw", page, pages, _widgetCount);
         c.drawTextCentered(205, 459, posBuf, 2, mid, 1);
@@ -1582,7 +1666,27 @@ bool CgbHtmlControl::runParseSelfTest() {
     Serial.printf("[TEST] widget map (+input/button/a/nested): %s\n", typesOk ? "OK" : "FAIL");
     Serial.printf("[TEST] scroll needed for full page: %s (contentH=%d)\n",
                   scrollOk ? "OK" : "FAIL", ctrl.contentHeight());
-    bool overall = ok && typesOk && scrollOk;
+
+    // Chrome hit zones (header/footer) — regression guard for dead RELOAD/UP/DOWN
+    bool chromeOk = false;
+    bool pageOk = false;
+    if (ok && scrollOk) {
+        chromeOk =
+            ctrl.chromeAtPoint(347, 29) == Chrome::RELOAD &&
+            ctrl.chromeAtPoint(52, 29) == Chrome::ESC &&
+            ctrl.chromeAtPoint(78, 460) == Chrome::UP &&
+            ctrl.chromeAtPoint(332, 460) == Chrome::DOWN &&
+            ctrl.chromeAtPoint(205, 240) == Chrome::NONE;
+        const int maxS = ctrl.maxScrollY();
+        ctrl.fireChrome(Chrome::DOWN);
+        pageOk = (maxS > 0) && (ctrl._scrollY > 0) && (ctrl._scrollY <= maxS);
+        ctrl.fireChrome(Chrome::UP);
+        pageOk = pageOk && (ctrl._scrollY == 0);
+    }
+    Serial.printf("[TEST] chrome hit (ESC/RELOAD/UP/DOWN): %s\n", chromeOk ? "OK" : "FAIL");
+    Serial.printf("[TEST] page UP/DOWN scroll: %s (scrollY=%d max=%d)\n",
+                  pageOk ? "OK" : "FAIL", ctrl._scrollY, ctrl.maxScrollY());
+    bool overall = ok && typesOk && scrollOk && chromeOk && pageOk;
     Serial.printf("[TEST] OVERALL: %s\n", overall ? "PASS" : "FAIL");
     Serial.println("=== CGB HTML CONTROL PARSE SELF-TEST DONE ===");
     return overall;
