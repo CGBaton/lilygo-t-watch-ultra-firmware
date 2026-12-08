@@ -27,6 +27,9 @@ public:
     bool isHtmlControlOpen() const { return _html.active(); }
     bool isOverlayOpen() const { return isKeyboardOpen() || isHtmlControlOpen(); }
 
+    // From AI app WIFI button: enable STA if needed and kick a fresh scan (non-blocking)
+    void ensureOnAndScan();
+
     // Serial diagnostic: parse fixture HTML → widgets (no radio)
     void runWebSelfTest();
 

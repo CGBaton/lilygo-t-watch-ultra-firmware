@@ -273,23 +273,41 @@ void WifiApp::setEnabled(bool on) {
     }
 }
 
+void WifiApp::ensureOnAndScan() {
+    _kbOpen = false;
+    _html.close();
+    _htmlProbePending = false;
+    if (!_enabled) {
+        setEnabled(true); // arms deferred scan
+        snprintf(_statusMsg, sizeof(_statusMsg), "WIFI ON — SCAN...");
+        return;
+    }
+    // Already on: refresh radio + scan now (async)
+    hardenStaRadio();
+    startScan();
+}
+
 void WifiApp::startScan() {
     if (!_enabled) return;
     _pendingScanAtMs = 0;
-    // If not connected, ensure STA isn't mid-connect (which aborts esp_wifi_scan_start)
-    if (WiFi.status() != WL_CONNECTED) {
+    _connectArmed = false;
+    // Mid-connect aborts scan — cancel arm/connect first
+    if (_connecting || WiFi.status() == WL_CONNECTED) {
+        // Keep association if already joined; still allow scan on ESP32
+    } else {
         WiFi.disconnect(false, false);
         _connecting = false;
     }
-    WiFi.setSleep(false);
+    hardenStaRadio();
+    WiFi.mode(WIFI_STA);
     WiFi.scanDelete();
-    // Explicit active scan, show_hidden=false, passive=false, 300ms per channel
-    int r = WiFi.scanNetworks(true, false, false, 300);
+    // Active scan CH1–13, show_hidden, longer dwell so phone hotspots appear
+    // (ESP32-S3 is 2.4 GHz only — 5 GHz-only phone hotspot will never list)
+    int r = WiFi.scanNetworks(true /*async*/, true /*show_hidden*/, false /*passive*/, 550);
     if (r == WIFI_SCAN_RUNNING) {
         _scanning = true;
-        snprintf(_statusMsg, sizeof(_statusMsg), "SCANNING CH 1-13...");
+        snprintf(_statusMsg, sizeof(_statusMsg), "SCAN 2.4GHz CH1-13");
     } else if (r >= 0) {
-        // Rare immediate result
         _scanning = false;
         _netCount = (r > MAX_NETS) ? MAX_NETS : r;
         for (int i = 0; i < _netCount; ++i) {
@@ -310,7 +328,11 @@ void WifiApp::startScan() {
         }
         WiFi.scanDelete();
         _page = 0;
-        snprintf(_statusMsg, sizeof(_statusMsg), "FOUND %d NETS", _netCount);
+        if (_netCount == 0) {
+            snprintf(_statusMsg, sizeof(_statusMsg), "NONE — HOTSPOT 2.4GHz?");
+        } else {
+            snprintf(_statusMsg, sizeof(_statusMsg), "FOUND %d NETS", _netCount);
+        }
     } else {
         _scanning = false;
         snprintf(_statusMsg, sizeof(_statusMsg), "SCAN ERR %d", r);
@@ -466,8 +488,12 @@ bool WifiApp::update(HardwareManager &hw, ThemeManager &themes) {
             }
             WiFi.scanDelete();
             _page = 0;
-            snprintf(_statusMsg, sizeof(_statusMsg), "FOUND %d NETS", _netCount);
-            Serial.printf("[WIFI] Async scan complete: %d networks\n", n);
+            if (_netCount == 0) {
+                snprintf(_statusMsg, sizeof(_statusMsg), "NONE — HOTSPOT 2.4GHz?");
+            } else {
+                snprintf(_statusMsg, sizeof(_statusMsg), "FOUND %d NETS", _netCount);
+            }
+            Serial.printf("[WIFI] Async scan complete: %d networks (2.4GHz only)\n", n);
             dirty = true;
         } else if (n == WIFI_SCAN_FAILED) {
             _scanning = false;
