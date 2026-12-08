@@ -78,13 +78,97 @@ size_t AiApp::utf8CharLen(uint8_t lead) {
     return 1;
 }
 
+size_t AiApp::utf8SafeCopyLen(const char *s, size_t maxBytes) {
+    if (!s || maxBytes == 0) return 0;
+    size_t i = 0;
+    while (s[i] && i < maxBytes) {
+        size_t cl = utf8CharLen(static_cast<uint8_t>(s[i]));
+        if (i + cl > maxBytes) break;
+        // Incomplete sequence at end of available bytes
+        for (size_t k = 1; k < cl; ++k) {
+            if (!s[i + k]) return i;
+        }
+        i += cl;
+    }
+    return i;
+}
+
+const char *AiApp::stripBom(const char *s) {
+    if (!s) return s;
+    const auto *u = reinterpret_cast<const uint8_t *>(s);
+    if (u[0] == 0xEF && u[1] == 0xBB && u[2] == 0xBF) return s + 3;
+    return s;
+}
+
 void AiApp::utf8Append(char *buf, size_t &len, size_t cap, const char *utf8Str) {
     if (!buf || !utf8Str || cap < 2) return;
-    size_t add = strlen(utf8Str);
-    if (len + add >= cap) return;
+    size_t room = cap - 1 - len;
+    size_t add = utf8SafeCopyLen(utf8Str, room);
+    if (add == 0) return;
     memcpy(buf + len, utf8Str, add);
     len += add;
     buf[len] = '\0';
+}
+
+void AiApp::appendAnswerUtf8(const char *payload) {
+    payload = stripBom(payload);
+    if (!payload || !payload[0]) return;
+    // Skip combining marks / normalize a few Wikipedia typography chars into ASCII/Cyrillic-safe form
+    char tmp[512];
+    size_t tlen = 0;
+    const char *p = payload;
+    while (*p && tlen + 4 < sizeof(tmp)) {
+        size_t cl = utf8CharLen(static_cast<uint8_t>(*p));
+        uint32_t cp = 0;
+        if (cl == 1) {
+            cp = static_cast<uint8_t>(*p);
+        } else if (cl == 2 && p[1]) {
+            cp = ((static_cast<uint8_t>(p[0]) & 0x1Fu) << 6) | (static_cast<uint8_t>(p[1]) & 0x3Fu);
+        } else if (cl == 3 && p[1] && p[2]) {
+            cp = ((static_cast<uint8_t>(p[0]) & 0x0Fu) << 12) |
+                 ((static_cast<uint8_t>(p[1]) & 0x3Fu) << 6) |
+                 (static_cast<uint8_t>(p[2]) & 0x3Fu);
+        } else if (cl == 4 && p[1] && p[2] && p[3]) {
+            cp = ((static_cast<uint8_t>(p[0]) & 0x07u) << 18) |
+                 ((static_cast<uint8_t>(p[1]) & 0x3Fu) << 12) |
+                 ((static_cast<uint8_t>(p[2]) & 0x3Fu) << 6) |
+                 (static_cast<uint8_t>(p[3]) & 0x3Fu);
+        } else {
+            break; // incomplete — stop; next BLE chunk continues the line assembler
+        }
+        p += cl;
+
+        // Combining diacritics (Wikipedia: фотоси́нтез) — skip
+        if (cp >= 0x0300 && cp <= 0x036F) continue;
+        // Typographic punctuation → ASCII
+        if (cp == 0x2013 || cp == 0x2014) { tmp[tlen++] = '-'; continue; }
+        if (cp == 0x2018 || cp == 0x2019 || cp == 0x201A) { tmp[tlen++] = '\''; continue; }
+        if (cp == 0x201C || cp == 0x201D || cp == 0x201E) { tmp[tlen++] = '"'; continue; }
+        if (cp == 0x00A0 || cp == 0x202F) { tmp[tlen++] = ' '; continue; }
+        if (cp == 0x2026) { // …
+            if (tlen + 3 < sizeof(tmp)) { tmp[tlen++] = '.'; tmp[tlen++] = '.'; tmp[tlen++] = '.'; }
+            continue;
+        }
+
+        // Re-encode codepoint as UTF-8 into tmp (or ASCII for remaps)
+        if (cp < 0x80) {
+            tmp[tlen++] = static_cast<char>(cp);
+        } else if (cp < 0x800) {
+            if (tlen + 2 >= sizeof(tmp)) break;
+            tmp[tlen++] = static_cast<char>(0xC0 | (cp >> 6));
+            tmp[tlen++] = static_cast<char>(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            if (tlen + 3 >= sizeof(tmp)) break;
+            tmp[tlen++] = static_cast<char>(0xE0 | (cp >> 12));
+            tmp[tlen++] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+            tmp[tlen++] = static_cast<char>(0x80 | (cp & 0x3F));
+        } else {
+            // Skip astral planes (emoji) — watch font has no glyphs
+            continue;
+        }
+    }
+    tmp[tlen] = '\0';
+    utf8Append(_answer, _answerLen, sizeof(_answer), tmp);
 }
 
 void AiApp::utf8Del(char *buf, size_t &len) {
@@ -215,16 +299,16 @@ void AiApp::stopBle() {
 bool AiApp::notifyTx(const char *utf8Line) {
     if (!_bleConnected || !g_tx || !utf8Line) return false;
     size_t len = strlen(utf8Line);
-    // Keep under default ATT payload; companion reassembles Q: line if needed
-    const size_t kChunk = 160;
+    // Never split mid-UTF-8 codepoint; companion reassembles Q: until \n
+    const size_t kChunk = 96;
     size_t off = 0;
     while (off < len) {
-        size_t n = len - off;
-        if (n > kChunk) n = kChunk;
+        size_t n = utf8SafeCopyLen(utf8Line + off, (len - off < kChunk) ? (len - off) : kChunk);
+        if (n == 0) break;
         g_tx->setValue(reinterpret_cast<const uint8_t *>(utf8Line + off), n);
         g_tx->notify();
         off += n;
-        delay(8); // brief yield between notifies — not UI-blocking long
+        delay(10);
     }
     return true;
 }
@@ -304,7 +388,7 @@ void AiApp::handlePhoneLine(const char *line) {
     if (!line || !line[0]) return;
 
     if (line[0] == 'A' && line[1] == ':') {
-        const char *payload = line + 2;
+        const char *payload = stripBom(line + 2);
         if (!_answerStarted) {
             _answer[0] = '\0';
             _answerLen = 0;
@@ -313,28 +397,23 @@ void AiApp::handlePhoneLine(const char *line) {
             strncpy(_source, "PHONE AI", sizeof(_source) - 1);
             _source[sizeof(_source) - 1] = '\0';
         }
-        size_t add = strlen(payload);
-        if (_answerLen + add >= sizeof(_answer)) {
-            add = sizeof(_answer) - 1 - _answerLen;
-        }
-        if (add > 0) {
-            memcpy(_answer + _answerLen, payload, add);
-            _answerLen += add;
-            _answer[_answerLen] = '\0';
-        }
+        size_t before = _answerLen;
+        appendAnswerUtf8(payload);
         _awaitingAnswer = false;
         refreshBtStatus();
         _dirty = true;
         Serial.printf("[AI] A chunk +%u total=%u\n",
-                      static_cast<unsigned>(add),
+                      static_cast<unsigned>(_answerLen - before),
                       static_cast<unsigned>(_answerLen));
         return;
     }
 
     if (line[0] == 'E' && line[1] == ':') {
-        const char *payload = line + 2;
-        snprintf(_answer, sizeof(_answer), "ERR: %s", payload[0] ? payload : "unknown");
-        _answerLen = strlen(_answer);
+        const char *payload = stripBom(line + 2);
+        _answer[0] = '\0';
+        _answerLen = 0;
+        utf8Append(_answer, _answerLen, sizeof(_answer), "ERR: ");
+        appendAnswerUtf8(payload[0] ? payload : "unknown");
         strncpy(_source, "ERROR", sizeof(_source) - 1);
         _awaitingAnswer = false;
         _answerStarted = true;
@@ -363,7 +442,7 @@ void AiApp::pollIncoming() {
         _dirty = true;
         Serial.println("[AI] BT disconnected");
     }
-    char localRx[512];
+    char localRx[768];
     size_t localLen = 0;
     bool hadRx = false;
     portENTER_CRITICAL(&g_rxMux);
@@ -380,7 +459,7 @@ void AiApp::pollIncoming() {
     portEXIT_CRITICAL(&g_rxMux);
 
     if (hadRx && localLen > 0) {
-        size_t room = sizeof(_rxAcc) - 1 - _rxAccLen;
+        size_t room = RX_ACC_CAP - 1 - _rxAccLen;
         size_t n = (localLen < room) ? localLen : room;
         if (n > 0) {
             memcpy(_rxAcc + _rxAccLen, localRx, n);
@@ -530,6 +609,14 @@ bool AiApp::handleMainTouch(const TouchEvent &ev) {
 }
 
 bool AiApp::handleKeyboardTouch(const TouchEvent &ev) {
+    // Large CGB keyboard: draft compact, keys ~40×74 for fast thumb typing.
+    static constexpr int kKeyW = 38;
+    static constexpr int kKeyH = 74;
+    static constexpr int kPitchX = 40;
+    static constexpr int kPitchY = 80;
+    static constexpr int kOriginX = 5;
+    static constexpr int kOriginY = 148;
+
     if (ev.type == GestureType::SWIPE_RIGHT) {
         _view = View::MAIN;
         _dirty = true;
@@ -537,12 +624,12 @@ bool AiApp::handleKeyboardTouch(const TouchEvent &ev) {
     }
     if (ev.type != GestureType::TAP) return false;
 
-    if (hitRect(ev.x, ev.y, 12, 12, 84, 46)) {
+    if (hitRect(ev.x, ev.y, 8, 6, 100, 48)) {
         _view = View::MAIN;
         _dirty = true;
         return false;
     }
-    if (hitRect(ev.x, ev.y, 298, 12, 100, 46)) {
+    if (hitRect(ev.x, ev.y, 302, 6, 100, 48)) {
         memcpy(_query, _draft, sizeof(_query));
         _queryLen = _draftLen;
         _query[sizeof(_query) - 1] = '\0';
@@ -558,27 +645,27 @@ bool AiApp::handleKeyboardTouch(const TouchEvent &ev) {
     else if (_kbPage == KbPage::SYM) grid = kKbSym;
 
     for (int r = 0; r < 3; ++r) {
-        int ky = 218 + r * 64;
+        int ky = kOriginY + r * kPitchY;
         for (int col = 0; col < 11; ++col) {
-            int kx = 8 + col * 36;
-            if (hitRect(ev.x, ev.y, kx, ky, 34, 56)) {
+            int kx = kOriginX + col * kPitchX;
+            if (hitRect(ev.x, ev.y, kx, ky, kKeyW, kKeyH)) {
                 utf8Append(_draft, _draftLen, sizeof(_draft), grid[r][col]);
                 _dirty = true;
                 return false;
             }
         }
     }
-    if (hitRect(ev.x, ev.y, 8, 414, 98, 62)) {
+    if (hitRect(ev.x, ev.y, 5, 392, 110, 78)) {
         _kbPage = static_cast<KbPage>((static_cast<uint8_t>(_kbPage) + 1) % 4);
         _dirty = true;
         return false;
     }
-    if (hitRect(ev.x, ev.y, 112, 414, 186, 62)) {
+    if (hitRect(ev.x, ev.y, 122, 392, 166, 78)) {
         utf8Append(_draft, _draftLen, sizeof(_draft), " ");
         _dirty = true;
         return false;
     }
-    if (hitRect(ev.x, ev.y, 304, 414, 98, 62)) {
+    if (hitRect(ev.x, ev.y, 295, 392, 110, 78)) {
         utf8Del(_draft, _draftLen);
         _dirty = true;
         return false;
@@ -701,32 +788,38 @@ void AiApp::renderKeyboard(Canvas &c, const ColorTheme &theme) {
     const uint16_t dim  = Canvas::rgbScaled(theme.primary, 78);
     const uint16_t dark = Canvas::rgbScaled(theme.primary, 26);
 
-    c.fillChamferRect(12, 12, 84, 46, 6, dark);
-    c.drawChamferRect(12, 12, 84, 46, 6, 1, dim);
-    c.drawTextCentered(54, 28, "BACK", 2, pri, 1);
-    c.drawTextCentered(198, 28, "QUERY", 2, pri, 1);
-    c.fillChamferRect(298, 12, 100, 46, 6, pri);
-    c.drawTextCentered(348, 28, "ASK", 2, 0x0000, 1);
+    static constexpr int kKeyW = 38;
+    static constexpr int kKeyH = 74;
+    static constexpr int kPitchX = 40;
+    static constexpr int kPitchY = 80;
+    static constexpr int kOriginX = 5;
+    static constexpr int kOriginY = 148;
 
-    c.fillChamferRect(14, 70, 382, 134, 8, dark);
-    c.drawChamferRect(14, 70, 382, 134, 8, 1, pri);
+    c.fillChamferRect(8, 6, 100, 48, 6, dark);
+    c.drawChamferRect(8, 6, 100, 48, 6, 1, dim);
+    c.drawTextCentered(58, 22, "НАЗАД", 2, pri, 1);
+    c.drawTextCentered(205, 22, "ВОПРОС", 2, pri, 1);
+    c.fillChamferRect(302, 6, 100, 48, 6, pri);
+    c.drawTextCentered(352, 22, "ОТПР", 2, 0x0000, 1);
 
-    char lines[4][80] = {};
+    // Compact 2-line draft — frees vertical room for big keys
+    c.fillChamferRect(8, 60, 394, 76, 8, dark);
+    c.drawChamferRect(8, 60, 394, 76, 8, 1, pri);
+
+    char lines[2][80] = {};
     int curL = 0, col = 0;
     size_t bi = 0;
     for (size_t i = 0; i < _draftLen;) {
         size_t cl = utf8CharLen(static_cast<uint8_t>(_draft[i]));
-        if (i + cl > _draftLen) cl = _draftLen - i;
-        if (col >= 28 || bi + cl >= sizeof(lines[0]) - 2) {
+        if (i + cl > _draftLen) break;
+        if (col >= 24 || bi + cl >= sizeof(lines[0]) - 2) {
             lines[curL][bi] = '\0';
-            if (curL < 3) ++curL;
+            if (curL < 1) { ++curL; col = 0; bi = 0; }
             else {
                 memcpy(lines[0], lines[1], sizeof(lines[0]));
-                memcpy(lines[1], lines[2], sizeof(lines[0]));
-                memcpy(lines[2], lines[3], sizeof(lines[0]));
-                lines[3][0] = '\0';
+                lines[1][0] = '\0';
+                col = 0; bi = 0;
             }
-            col = 0; bi = 0;
         }
         memcpy(lines[curL] + bi, _draft + i, cl);
         bi += cl;
@@ -735,8 +828,8 @@ void AiApp::renderKeyboard(Canvas &c, const ColorTheme &theme) {
     }
     if (bi + 1 < sizeof(lines[0])) lines[curL][bi++] = '_';
     lines[curL][bi] = '\0';
-    for (int l = 0; l <= curL && l < 4; ++l) {
-        c.drawText(26, 86 + l * 28, lines[l], 2, pri, 1);
+    for (int l = 0; l <= curL && l < 2; ++l) {
+        c.drawText(20, 74 + l * 28, lines[l], 2, pri, 1);
     }
 
     const char *(*grid)[11] = kKbRu;
@@ -746,24 +839,24 @@ void AiApp::renderKeyboard(Canvas &c, const ColorTheme &theme) {
     else if (_kbPage == KbPage::SYM) { grid = kKbSym; modeLabel = "123"; }
 
     for (int r = 0; r < 3; ++r) {
-        int ky = 218 + r * 64;
+        int ky = kOriginY + r * kPitchY;
         for (int colIdx = 0; colIdx < 11; ++colIdx) {
-            int kx = 8 + colIdx * 36;
-            c.fillChamferRect(kx, ky, 34, 56, 4, dark);
-            c.drawChamferRect(kx, ky, 34, 56, 4, 1, dim);
-            c.drawTextCentered(kx + 17, ky + 21, grid[r][colIdx], 2, pri, 1);
+            int kx = kOriginX + colIdx * kPitchX;
+            c.fillChamferRect(kx, ky, kKeyW, kKeyH, 5, dark);
+            c.drawChamferRect(kx, ky, kKeyW, kKeyH, 5, 1, dim);
+            c.drawTextCentered(kx + kKeyW / 2, ky + 28, grid[r][colIdx], 2, pri, 1);
         }
     }
 
-    c.fillChamferRect(8, 414, 98, 62, 6, dark);
-    c.drawChamferRect(8, 414, 98, 62, 6, 1, pri);
-    c.drawTextCentered(57, 438, modeLabel, 2, pri, 1);
-    c.fillChamferRect(112, 414, 186, 62, 6, dark);
-    c.drawChamferRect(112, 414, 186, 62, 6, 1, dim);
-    c.drawTextCentered(205, 438, "SPACE", 2, mid, 1);
-    c.fillChamferRect(304, 414, 98, 62, 6, dark);
-    c.drawChamferRect(304, 414, 98, 62, 6, 1, pri);
-    c.drawTextCentered(353, 438, "DEL", 2, pri, 1);
+    c.fillChamferRect(5, 392, 110, 78, 7, dark);
+    c.drawChamferRect(5, 392, 110, 78, 7, 1, pri);
+    c.drawTextCentered(60, 420, modeLabel, 2, pri, 1);
+    c.fillChamferRect(122, 392, 166, 78, 7, dark);
+    c.drawChamferRect(122, 392, 166, 78, 7, 1, dim);
+    c.drawTextCentered(205, 420, "ПРОБЕЛ", 2, mid, 1);
+    c.fillChamferRect(295, 392, 110, 78, 7, dark);
+    c.drawChamferRect(295, 392, 110, 78, 7, 1, pri);
+    c.drawTextCentered(350, 420, "УДАЛ", 2, pri, 1);
 }
 
 void AiApp::runSelfTest() {

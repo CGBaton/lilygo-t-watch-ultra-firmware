@@ -50,11 +50,14 @@ private:
     void pollIncoming();
     void handlePhoneLine(const char *line);
     bool notifyTx(const char *utf8Line);
+    void appendAnswerUtf8(const char *payload);
 
     static void utf8Append(char *buf, size_t &len, size_t cap, const char *utf8Str);
     static size_t utf8CharLen(uint8_t lead);
+    static size_t utf8SafeCopyLen(const char *s, size_t maxBytes);
     static void utf8Del(char *buf, size_t &len);
     static void truncUtf8(char *dst, size_t dstCap, const char *src, int maxCp);
+    static const char *stripBom(const char *s);
 
     void renderMain(Canvas &c, const ColorTheme &theme);
     void renderKeyboard(Canvas &c, const ColorTheme &theme);
@@ -83,14 +86,15 @@ private:
     bool     _answerStarted = false;
     uint32_t _askStartedMs = 0;
 
-    // RX line assembly (phone may fragment writes)
-    char     _rxAcc[512] = {};
+    // RX line assembly (phone may fragment writes across BLE packets)
+    static constexpr size_t RX_ACC_CAP = 1536;
+    char     _rxAcc[RX_ACC_CAP] = {};
     size_t   _rxAccLen = 0;
 
     // Cross-callback flags (NimBLE callbacks → UI thread)
     volatile bool _evtConnect = false;
     volatile bool _evtDisconnect = false;
     volatile bool _evtRx = false;
-    char     _rxPending[512] = {};
+    char     _rxPending[768] = {};
     volatile size_t _rxPendingLen = 0;
 };
