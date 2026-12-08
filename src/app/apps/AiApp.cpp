@@ -16,6 +16,7 @@ static bool hitRect(int px, int py, int x, int y, int w, int h) {
     return px >= x && px < (x + w) && py >= y && py < (y + h);
 }
 
+// Standard 11-col ЙЦУКЕН (Х after З — not shifted onto SYM).
 static const char *kKbRu[3][11] = {
     {"Й","Ц","У","К","Е","Н","Г","Ш","Щ","З","Х"},
     {"Ф","Ы","В","А","П","Р","О","Л","Д","Ж","Э"},
@@ -36,6 +37,15 @@ static const char *kKbSym[3][11] = {
     {"+","-","*","/","=","^","(",")","[","]","%"},
     {"×","÷","±","√","π","°","<",">",".",",","_"}
 };
+
+// Wide keys, normal height, full 410px (11×37).
+static constexpr int kKbCols   = 11;
+static constexpr int kKbKeyW   = 36;
+static constexpr int kKbKeyH   = 54;
+static constexpr int kKbPitchX = 37;
+static constexpr int kKbPitchY = 60;
+static constexpr int kKbOriginX = 2;
+static constexpr int kKbOriginY = 214;
 
 static AiApp *g_ai = nullptr;
 static NimBLEServer *g_server = nullptr;
@@ -635,16 +645,6 @@ bool AiApp::handleMainTouch(const TouchEvent &ev) {
 }
 
 bool AiApp::handleKeyboardTouch(const TouchEvent &ev) {
-    // WIDER keys (full 410px), normal height — not tall/stretched vertically.
-    // 10 letter columns → ~40px wide hit boxes; rare letters on SYM.
-    static constexpr int kCols = 10;
-    static constexpr int kKeyW = 40;
-    static constexpr int kKeyH = 54;
-    static constexpr int kPitchX = 41;
-    static constexpr int kPitchY = 60;
-    static constexpr int kOriginX = 0;
-    static constexpr int kOriginY = 214;
-
     if (ev.type == GestureType::SWIPE_RIGHT) {
         _view = View::MAIN;
         _dirty = true;
@@ -667,38 +667,16 @@ bool AiApp::handleKeyboardTouch(const TouchEvent &ev) {
         return false;
     }
 
-    // Wide layouts: 10 cols (RU / EN / SYM pages redefined below in render)
-    const char *(*grid)[10] = nullptr;
-    static const char *kRu10[3][10] = {
-        {"Й","Ц","У","К","Е","Н","Г","Ш","Щ","З"},
-        {"Ф","Ы","В","А","П","Р","О","Л","Д","Ж"},
-        {"Я","Ч","С","М","И","Т","Ь","Б","Ю","Э"}
-    };
-    static const char *kLo10[3][10] = {
-        {"q","w","e","r","t","y","u","i","o","p"},
-        {"a","s","d","f","g","h","j","k","l","-"},
-        {"z","x","c","v","b","n","m",".","!","?"}
-    };
-    static const char *kUp10[3][10] = {
-        {"Q","W","E","R","T","Y","U","I","O","P"},
-        {"A","S","D","F","G","H","J","K","L","-"},
-        {"Z","X","C","V","B","N","M",".","!","?"}
-    };
-    static const char *kSy10[3][10] = {
-        {"1","2","3","4","5","6","7","8","9","0"},
-        {"Х","Ъ","Ё",",",":","/","(",")","[","]"},
-        {"+","-","*","=","№","%","«","»","_","@"}
-    };
-    if (_kbPage == KbPage::RU) grid = kRu10;
-    else if (_kbPage == KbPage::LOWER) grid = kLo10;
-    else if (_kbPage == KbPage::UPPER) grid = kUp10;
-    else grid = kSy10;
+    const char *(*grid)[11] = kKbRu;
+    if (_kbPage == KbPage::LOWER) grid = kKbLower;
+    else if (_kbPage == KbPage::UPPER) grid = kKbUpper;
+    else if (_kbPage == KbPage::SYM) grid = kKbSym;
 
     for (int r = 0; r < 3; ++r) {
-        int ky = kOriginY + r * kPitchY;
-        for (int col = 0; col < kCols; ++col) {
-            int kx = kOriginX + col * kPitchX;
-            if (hitRect(ev.x, ev.y, kx, ky, kKeyW, kKeyH)) {
+        int ky = kKbOriginY + r * kKbPitchY;
+        for (int col = 0; col < kKbCols; ++col) {
+            int kx = kKbOriginX + col * kKbPitchX;
+            if (hitRect(ev.x, ev.y, kx, ky, kKbKeyW, kKbKeyH)) {
                 utf8Append(_draft, _draftLen, sizeof(_draft), grid[r][col]);
                 _dirty = true;
                 return false;
@@ -777,20 +755,24 @@ void AiApp::renderMain(Canvas &c, const ColorTheme &theme) {
         c.drawText(18, 238, "PHONE APP = INTERNET", 1, dim, 1);
     }
 
+    // Answer box: full width of panel (scale 2 ≈ 12px/glyph → ~29 codepoints).
     c.fillChamferRect(14, 258, 382, 180, 8, dark);
     c.drawChamferRect(14, 258, 382, 180, 8, 1, dim);
 
-    static char lines[48][28];
+    static constexpr int kAnsMaxCp = 29;
+    static constexpr int kAnsMaxLines = 64;
+    static char lines[kAnsMaxLines][96]; // room for Cyrillic UTF-8 (2+ bytes/cp)
     int lineCount = 0;
     if (_answer[0]) {
         size_t i = 0;
         size_t alen = strlen(_answer);
-        while (i < alen && lineCount < 48) {
+        while (i < alen && lineCount < kAnsMaxLines) {
             size_t bi = 0;
             int cps = 0;
-            while (i < alen && cps < 22 && bi + 4 < sizeof(lines[0])) {
+            while (i < alen && cps < kAnsMaxCp && bi + 4 < sizeof(lines[0])) {
                 size_t cl = utf8CharLen(static_cast<uint8_t>(_answer[i]));
                 if (i + cl > alen) break;
+                if (bi + cl >= sizeof(lines[0])) break;
                 memcpy(lines[lineCount] + bi, _answer + i, cl);
                 bi += cl;
                 i += cl;
@@ -813,7 +795,7 @@ void AiApp::renderMain(Canvas &c, const ColorTheme &theme) {
         for (int row = 0; row < vis; ++row) {
             int li = _scrollY + row;
             if (li >= lineCount) break;
-            c.drawText(26, 272 + row * 22, lines[li], 2, pri, 1);
+            c.drawText(22, 272 + row * 22, lines[li], 2, pri, 1);
         }
     }
 
@@ -837,14 +819,6 @@ void AiApp::renderKeyboard(Canvas &c, const ColorTheme &theme) {
     const uint16_t mid  = Canvas::rgbScaled(theme.primary, 160);
     const uint16_t dim  = Canvas::rgbScaled(theme.primary, 78);
     const uint16_t dark = Canvas::rgbScaled(theme.primary, 26);
-
-    static constexpr int kCols = 10;
-    static constexpr int kKeyW = 40;
-    static constexpr int kKeyH = 54;
-    static constexpr int kPitchX = 41;
-    static constexpr int kPitchY = 60;
-    static constexpr int kOriginX = 0;
-    static constexpr int kOriginY = 214;
 
     c.fillChamferRect(8, 8, 100, 48, 6, dark);
     c.drawChamferRect(8, 8, 100, 48, 6, 1, dim);
@@ -884,39 +858,21 @@ void AiApp::renderKeyboard(Canvas &c, const ColorTheme &theme) {
         c.drawText(20, 78 + l * 28, lines[l], 2, pri, 1);
     }
 
-    static const char *kRu10[3][10] = {
-        {"Й","Ц","У","К","Е","Н","Г","Ш","Щ","З"},
-        {"Ф","Ы","В","А","П","Р","О","Л","Д","Ж"},
-        {"Я","Ч","С","М","И","Т","Ь","Б","Ю","Э"}
-    };
-    static const char *kLo10[3][10] = {
-        {"q","w","e","r","t","y","u","i","o","p"},
-        {"a","s","d","f","g","h","j","k","l","-"},
-        {"z","x","c","v","b","n","m",".","!","?"}
-    };
-    static const char *kUp10[3][10] = {
-        {"Q","W","E","R","T","Y","U","I","O","P"},
-        {"A","S","D","F","G","H","J","K","L","-"},
-        {"Z","X","C","V","B","N","M",".","!","?"}
-    };
-    static const char *kSy10[3][10] = {
-        {"1","2","3","4","5","6","7","8","9","0"},
-        {"Х","Ъ","Ё",",",":","/","(",")","[","]"},
-        {"+","-","*","=","№","%","«","»","_","@"}
-    };
-    const char *(*grid)[10] = kRu10;
+    const char *(*grid)[11] = kKbRu;
     const char *modeLabel = "АБВ";
-    if (_kbPage == KbPage::LOWER) { grid = kLo10; modeLabel = "abc"; }
-    else if (_kbPage == KbPage::UPPER) { grid = kUp10; modeLabel = "ABC"; }
-    else if (_kbPage == KbPage::SYM) { grid = kSy10; modeLabel = "123"; }
+    if (_kbPage == KbPage::LOWER) { grid = kKbLower; modeLabel = "abc"; }
+    else if (_kbPage == KbPage::UPPER) { grid = kKbUpper; modeLabel = "ABC"; }
+    else if (_kbPage == KbPage::SYM) { grid = kKbSym; modeLabel = "123"; }
 
     for (int r = 0; r < 3; ++r) {
-        int ky = kOriginY + r * kPitchY;
-        for (int colIdx = 0; colIdx < kCols; ++colIdx) {
-            int kx = kOriginX + colIdx * kPitchX;
-            c.fillChamferRect(kx, ky, kKeyW, kKeyH, 4, dark);
-            c.drawChamferRect(kx, ky, kKeyW, kKeyH, 4, 1, dim);
-            c.drawTextCentered(kx + kKeyW / 2, ky + 18, grid[r][colIdx], 2, pri, 1);
+        int ky = kKbOriginY + r * kKbPitchY;
+        for (int colIdx = 0; colIdx < kKbCols; ++colIdx) {
+            int kx = kKbOriginX + colIdx * kKbPitchX;
+            c.fillChamferRect(kx, ky, kKbKeyW, kKbKeyH, 4, dark);
+            c.drawChamferRect(kx, ky, kKbKeyW, kKbKeyH, 4, 1, dim);
+            // Center glyph in key (Х lives at row0 col10 — standard ЙЦУКЕН)
+            c.drawTextCentered(kx + kKbKeyW / 2, ky + (kKbKeyH - 14) / 2,
+                               grid[r][colIdx], 2, pri, 1);
         }
     }
 
