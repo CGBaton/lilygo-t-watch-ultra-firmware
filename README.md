@@ -27,8 +27,19 @@
   - `RADIO` — радиоинструменты и сканер спектра на базе SX1262;
   - `NOTES` — текстовые заметки и просмотр изображений на microSD или Flash + встроенный локальный Wi-Fi веб-портал (`CGB-WATCH`, `192.168.4.1`) для загрузки заметок с телефона/ПК;
   - `ESP` — универсальный пульт управления самодельными устройствами на ESP32/ESP8266 по ESP-NOW (протокол CGB ESP-LINK v1);
-  - `AI` — вопрос к нейросети через **Bluetooth LE** (телефон держит интернет; companion `cgb_ai_bt_bridge`, без Wi‑Fi hotspot). См. [AI_BT.md](AI_BT.md).
+  - `AI` — вопрос к нейросети через **Bluetooth LE** (телефон держит интернет; companion в [`android/cgb_ai_bt_bridge/`](android/cgb_ai_bt_bridge/), без Wi‑Fi hotspot). См. [AI_BT.md](AI_BT.md).
 - **Диагностические команды по USB Serial (115200 baud):** `SETTIME YYYY MM DD HH MM SS`, `GETTIME`, `WIFISCAN`, `LORATEST`, `NOTESTEST`, `CHATTEST`, `ESPTEST`, `AITEST`.
+
+## Android companion (BLE AI)
+
+Исходники приложения для телефона: **[`android/cgb_ai_bt_bridge/`](android/cgb_ai_bt_bridge/README.md)**.
+
+```bat
+cd android\cgb_ai_bt_bridge
+gradlew.bat assembleDebug
+```
+
+APK после сборки: `android/cgb_ai_bt_bridge/app/build/outputs/apk/debug/app-debug.apk` (артефакты и `*.apk` в git не входят).
 
 ## SDK для DIY-устройств (`esp_device_sdk/`)
 
@@ -44,6 +55,7 @@
 
 ```text
 .
+├── android/cgb_ai_bt_bridge/  # Android companion: BLE AI bridge (Gradle)
 ├── boards/                 # Описание платы lilygo-t-watch-ultra для PlatformIO
 ├── variants/               # Распиновка pins_arduino.h для LilyGO T-Watch Ultra
 ├── esp_device_sdk/         # SDK для подключения DIY-устройств ESP32/ESP8266

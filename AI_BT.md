@@ -5,9 +5,9 @@
 ## Быстрый старт
 
 1. Прошивка уже с BLE AI (advertise `CGB-AI`).
-2. Установите companion:  
-   `C:\Users\топ комп\Documents\PlatformIO\Projects\cgb_ai_bt_bridge\`  
-   (см. README там — сборка APK в Android Studio).
+2. Установите companion из репозитория:  
+   [`android/cgb_ai_bt_bridge/`](android/cgb_ai_bt_bridge/README.md)  
+   (`gradlew.bat assembleDebug` или Android Studio).
 3. Часы → **AI** → статус **BT WAIT**.
 4. Телефон → **Подключить** → **BT OK**.
 5. Вопрос на часах → **SEND** → ответ на экране.

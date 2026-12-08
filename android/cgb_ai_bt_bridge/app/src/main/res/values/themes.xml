@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.CgbAiBt" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/cgb_fg</item>
+        <item name="colorPrimaryVariant">@color/cgb_fg</item>
+        <item name="colorOnPrimary">@color/cgb_bg</item>
+        <item name="colorSecondary">@color/cgb_fg</item>
+        <item name="colorOnSecondary">@color/cgb_bg</item>
+        <item name="android:statusBarColor">@color/cgb_bg</item>
+        <item name="android:navigationBarColor">@color/cgb_bg</item>
+        <item name="android:windowBackground">@color/cgb_bg</item>
+        <item name="android:textColorPrimary">@color/cgb_fg</item>
+        <item name="android:textColorSecondary">@color/cgb_dim</item>
+        <item name="android:fontFamily">monospace</item>
+    </style>
+
+    <style name="CgbButton">
+        <item name="android:background">@drawable/bg_btn_fill</item>
+        <item name="android:textColor">@color/cgb_bg</item>
+        <item name="android:textAllCaps">true</item>
+        <item name="android:textSize">14sp</item>
+        <item name="android:letterSpacing">0.12</item>
+        <item name="android:minHeight">52dp</item>
+        <item name="android:fontFamily">monospace</item>
+    </style>
+
+    <style name="CgbButton.Outline">
+        <item name="android:background">@drawable/bg_btn_outline</item>
+        <item name="android:textColor">@color/cgb_fg</item>
+        <item name="android:textAllCaps">true</item>
+        <item name="android:textSize">14sp</item>
+        <item name="android:letterSpacing">0.12</item>
+        <item name="android:minHeight">52dp</item>
+        <item name="android:fontFamily">monospace</item>
+    </style>
+</resources>

@@ -26,3 +26,12 @@ Desktop.ini
 *.tmp
 *.swp
 *~
+
+# Android companion (android/cgb_ai_bt_bridge)
+android/**/.gradle/
+android/**/build/
+android/**/local.properties
+android/**/*.iml
+android/**/.idea/
+*.apk
+
