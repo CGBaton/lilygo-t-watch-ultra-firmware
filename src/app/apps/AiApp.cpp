@@ -609,12 +609,12 @@ bool AiApp::handleMainTouch(const TouchEvent &ev) {
 }
 
 bool AiApp::handleKeyboardTouch(const TouchEvent &ev) {
-    // Large CGB keyboard: draft compact, keys ~40×74 for fast thumb typing.
-    static constexpr int kKeyW = 38;
+    // Large CGB keyboard: draft compact, tall keys (fit 410px: 11×37).
+    static constexpr int kKeyW = 35;
     static constexpr int kKeyH = 74;
-    static constexpr int kPitchX = 40;
+    static constexpr int kPitchX = 37;
     static constexpr int kPitchY = 80;
-    static constexpr int kOriginX = 5;
+    static constexpr int kOriginX = 4;
     static constexpr int kOriginY = 148;
 
     if (ev.type == GestureType::SWIPE_RIGHT) {
@@ -788,11 +788,11 @@ void AiApp::renderKeyboard(Canvas &c, const ColorTheme &theme) {
     const uint16_t dim  = Canvas::rgbScaled(theme.primary, 78);
     const uint16_t dark = Canvas::rgbScaled(theme.primary, 26);
 
-    static constexpr int kKeyW = 38;
+    static constexpr int kKeyW = 35;
     static constexpr int kKeyH = 74;
-    static constexpr int kPitchX = 40;
+    static constexpr int kPitchX = 37;
     static constexpr int kPitchY = 80;
-    static constexpr int kOriginX = 5;
+    static constexpr int kOriginX = 4;
     static constexpr int kOriginY = 148;
 
     c.fillChamferRect(8, 6, 100, 48, 6, dark);
