@@ -6,6 +6,7 @@
 #include <freertos/portmacro.h>
 #include <stdio.h>
 #include <string.h>
+#include <vector>
 
 namespace {
 
@@ -49,9 +50,10 @@ class AiBleServerCallbacks : public NimBLEServerCallbacks {
     }
     void onDisconnect(NimBLEServer *pServer) override {
         (void)pServer;
-        if (g_ai) g_ai->onBleConnect(false);
-        if (g_adv) {
-            g_adv->start();
+        if (g_ai) {
+            g_ai->onBleConnect(false);
+            // Re-advertise only while AI app is active
+            if (g_adv) g_adv->start();
         }
     }
 };
@@ -234,29 +236,46 @@ void AiApp::refreshBtStatus() {
 }
 
 void AiApp::startBle() {
-    if (_bleReady) {
+    g_ai = this;
+    // Soft re-enter: stack left alive after exit (deinit on UI caused lag/reboot).
+    if (_bleReady && g_server && g_tx && g_rx) {
+        _bleConnected = (g_server->getConnectedCount() > 0);
+        if (g_adv && !_bleConnected) {
+            g_adv->start();
+        }
         refreshBtStatus();
+        Serial.printf("[AI] BLE resume connected=%d\n", _bleConnected ? 1 : 0);
         return;
     }
-    g_ai = this;
-    NimBLEDevice::init(BLE_ADV_NAME);
-    NimBLEDevice::setPower(ESP_PWR_LVL_P9);
-    NimBLEDevice::setMTU(247);
 
-    g_server = NimBLEDevice::createServer();
-    g_server->setCallbacks(&g_serverCb);
+    if (!NimBLEDevice::getInitialized()) {
+        NimBLEDevice::init(BLE_ADV_NAME);
+        NimBLEDevice::setPower(ESP_PWR_LVL_P9);
+        NimBLEDevice::setMTU(247);
+    }
 
-    NimBLEService *svc = g_server->createService(NUS_SERVICE_UUID);
+    if (!g_server) {
+        g_server = NimBLEDevice::createServer();
+        g_server->setCallbacks(&g_serverCb);
+    }
 
-    g_tx = svc->createCharacteristic(
-        NUS_TX_UUID,
-        NIMBLE_PROPERTY::NOTIFY);
-    g_rx = svc->createCharacteristic(
-        NUS_RX_UUID,
-        NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
-    g_rx->setCallbacks(&g_rxCb);
-
-    svc->start();
+    NimBLEService *svc = g_server->getServiceByUUID(NUS_SERVICE_UUID);
+    if (!svc) {
+        svc = g_server->createService(NUS_SERVICE_UUID);
+        // READ|NOTIFY so Android can discover CCCD reliably; phone subscribes for Q:
+        g_tx = svc->createCharacteristic(
+            NUS_TX_UUID,
+            NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+        g_rx = svc->createCharacteristic(
+            NUS_RX_UUID,
+            NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+        g_rx->setCallbacks(&g_rxCb);
+        svc->start();
+    } else {
+        g_tx = svc->getCharacteristic(NUS_TX_UUID);
+        g_rx = svc->getCharacteristic(NUS_RX_UUID);
+        if (g_rx) g_rx->setCallbacks(&g_rxCb);
+    }
 
     g_adv = NimBLEDevice::getAdvertising();
     g_adv->addServiceUUID(NUS_SERVICE_UUID);
@@ -265,42 +284,45 @@ void AiApp::startBle() {
     g_adv->start();
 
     _bleReady = true;
-    _bleConnected = false;
+    _bleConnected = (g_server && g_server->getConnectedCount() > 0);
     refreshBtStatus();
     Serial.printf("[AI] BLE advertise \"%s\" NUS %s\n", BLE_ADV_NAME, NUS_SERVICE_UUID);
 }
 
 void AiApp::stopBle() {
+    // Non-blocking soft stop — NEVER NimBLEDevice::deinit() on UI/exit (reboot/lag).
     cancelAsk();
-    if (!_bleReady) {
-        g_ai = nullptr;
-        return;
-    }
-    if (g_adv) {
-        g_adv->stop();
-    }
-    NimBLEDevice::deinit(true);
-    g_server = nullptr;
-    g_tx = nullptr;
-    g_rx = nullptr;
-    g_adv = nullptr;
-    g_ai = nullptr;
-    _bleReady = false;
+    g_ai = nullptr; // callbacks become no-ops immediately
     _bleConnected = false;
+    _awaitingAnswer = false;
     _rxAccLen = 0;
     _rxPendingLen = 0;
     _evtConnect = false;
     _evtDisconnect = false;
     _evtRx = false;
+
+    if (g_adv) {
+        g_adv->stop();
+    }
+    if (g_server) {
+        std::vector<uint16_t> peers = g_server->getPeerDevices();
+        for (uint16_t peer : peers) {
+            g_server->disconnect(peer);
+        }
+    }
     refreshBtStatus();
-    Serial.println("[AI] BLE stopped");
+    Serial.println("[AI] BLE soft-stop (stack kept)");
 }
 
 bool AiApp::notifyTx(const char *utf8Line) {
     if (!_bleConnected || !g_tx || !utf8Line) return false;
+    if (g_tx->getSubscribedCount() == 0) {
+        Serial.println("[AI] TX notify: no CCCD subscriber");
+        return false;
+    }
     size_t len = strlen(utf8Line);
-    // Never split mid-UTF-8 codepoint; companion reassembles Q: until \n
-    const size_t kChunk = 96;
+    // Small chunks; never split mid-UTF-8; companion reassembles until \n
+    const size_t kChunk = 80;
     size_t off = 0;
     while (off < len) {
         size_t n = utf8SafeCopyLen(utf8Line + off, (len - off < kChunk) ? (len - off) : kChunk);
@@ -308,7 +330,7 @@ bool AiApp::notifyTx(const char *utf8Line) {
         g_tx->setValue(reinterpret_cast<const uint8_t *>(utf8Line + off), n);
         g_tx->notify();
         off += n;
-        delay(10);
+        delay(12);
     }
     return true;
 }
@@ -376,7 +398,11 @@ void AiApp::startAskBle(const char *query) {
 
     if (!notifyTx(line)) {
         _awaitingAnswer = false;
-        snprintf(_status, sizeof(_status), "TX FAIL");
+        if (g_tx && g_tx->getSubscribedCount() == 0) {
+            snprintf(_status, sizeof(_status), "PHONE: NO NOTIFY");
+        } else {
+            snprintf(_status, sizeof(_status), "TX FAIL");
+        }
         _dirty = true;
         Serial.println("[AI] notify Q failed");
         return;
@@ -609,13 +635,15 @@ bool AiApp::handleMainTouch(const TouchEvent &ev) {
 }
 
 bool AiApp::handleKeyboardTouch(const TouchEvent &ev) {
-    // Large CGB keyboard: draft compact, tall keys (fit 410px: 11×37).
-    static constexpr int kKeyW = 35;
-    static constexpr int kKeyH = 74;
-    static constexpr int kPitchX = 37;
-    static constexpr int kPitchY = 80;
-    static constexpr int kOriginX = 4;
-    static constexpr int kOriginY = 148;
+    // WIDER keys (full 410px), normal height — not tall/stretched vertically.
+    // 10 letter columns → ~40px wide hit boxes; rare letters on SYM.
+    static constexpr int kCols = 10;
+    static constexpr int kKeyW = 40;
+    static constexpr int kKeyH = 54;
+    static constexpr int kPitchX = 41;
+    static constexpr int kPitchY = 60;
+    static constexpr int kOriginX = 0;
+    static constexpr int kOriginY = 214;
 
     if (ev.type == GestureType::SWIPE_RIGHT) {
         _view = View::MAIN;
@@ -624,12 +652,12 @@ bool AiApp::handleKeyboardTouch(const TouchEvent &ev) {
     }
     if (ev.type != GestureType::TAP) return false;
 
-    if (hitRect(ev.x, ev.y, 8, 6, 100, 48)) {
+    if (hitRect(ev.x, ev.y, 8, 8, 100, 48)) {
         _view = View::MAIN;
         _dirty = true;
         return false;
     }
-    if (hitRect(ev.x, ev.y, 302, 6, 100, 48)) {
+    if (hitRect(ev.x, ev.y, 302, 8, 100, 48)) {
         memcpy(_query, _draft, sizeof(_query));
         _queryLen = _draftLen;
         _query[sizeof(_query) - 1] = '\0';
@@ -639,14 +667,36 @@ bool AiApp::handleKeyboardTouch(const TouchEvent &ev) {
         return false;
     }
 
-    const char *(*grid)[11] = kKbRu;
-    if (_kbPage == KbPage::LOWER) grid = kKbLower;
-    else if (_kbPage == KbPage::UPPER) grid = kKbUpper;
-    else if (_kbPage == KbPage::SYM) grid = kKbSym;
+    // Wide layouts: 10 cols (RU / EN / SYM pages redefined below in render)
+    const char *(*grid)[10] = nullptr;
+    static const char *kRu10[3][10] = {
+        {"Й","Ц","У","К","Е","Н","Г","Ш","Щ","З"},
+        {"Ф","Ы","В","А","П","Р","О","Л","Д","Ж"},
+        {"Я","Ч","С","М","И","Т","Ь","Б","Ю","Э"}
+    };
+    static const char *kLo10[3][10] = {
+        {"q","w","e","r","t","y","u","i","o","p"},
+        {"a","s","d","f","g","h","j","k","l","-"},
+        {"z","x","c","v","b","n","m",".","!","?"}
+    };
+    static const char *kUp10[3][10] = {
+        {"Q","W","E","R","T","Y","U","I","O","P"},
+        {"A","S","D","F","G","H","J","K","L","-"},
+        {"Z","X","C","V","B","N","M",".","!","?"}
+    };
+    static const char *kSy10[3][10] = {
+        {"1","2","3","4","5","6","7","8","9","0"},
+        {"Х","Ъ","Ё",",",":","/","(",")","[","]"},
+        {"+","-","*","=","№","%","«","»","_","@"}
+    };
+    if (_kbPage == KbPage::RU) grid = kRu10;
+    else if (_kbPage == KbPage::LOWER) grid = kLo10;
+    else if (_kbPage == KbPage::UPPER) grid = kUp10;
+    else grid = kSy10;
 
     for (int r = 0; r < 3; ++r) {
         int ky = kOriginY + r * kPitchY;
-        for (int col = 0; col < 11; ++col) {
+        for (int col = 0; col < kCols; ++col) {
             int kx = kOriginX + col * kPitchX;
             if (hitRect(ev.x, ev.y, kx, ky, kKeyW, kKeyH)) {
                 utf8Append(_draft, _draftLen, sizeof(_draft), grid[r][col]);
@@ -655,17 +705,17 @@ bool AiApp::handleKeyboardTouch(const TouchEvent &ev) {
             }
         }
     }
-    if (hitRect(ev.x, ev.y, 5, 392, 110, 78)) {
+    if (hitRect(ev.x, ev.y, 4, 400, 110, 70)) {
         _kbPage = static_cast<KbPage>((static_cast<uint8_t>(_kbPage) + 1) % 4);
         _dirty = true;
         return false;
     }
-    if (hitRect(ev.x, ev.y, 122, 392, 166, 78)) {
+    if (hitRect(ev.x, ev.y, 120, 400, 170, 70)) {
         utf8Append(_draft, _draftLen, sizeof(_draft), " ");
         _dirty = true;
         return false;
     }
-    if (hitRect(ev.x, ev.y, 295, 392, 110, 78)) {
+    if (hitRect(ev.x, ev.y, 296, 400, 110, 70)) {
         utf8Del(_draft, _draftLen);
         _dirty = true;
         return false;
@@ -788,36 +838,38 @@ void AiApp::renderKeyboard(Canvas &c, const ColorTheme &theme) {
     const uint16_t dim  = Canvas::rgbScaled(theme.primary, 78);
     const uint16_t dark = Canvas::rgbScaled(theme.primary, 26);
 
-    static constexpr int kKeyW = 35;
-    static constexpr int kKeyH = 74;
-    static constexpr int kPitchX = 37;
-    static constexpr int kPitchY = 80;
-    static constexpr int kOriginX = 4;
-    static constexpr int kOriginY = 148;
+    static constexpr int kCols = 10;
+    static constexpr int kKeyW = 40;
+    static constexpr int kKeyH = 54;
+    static constexpr int kPitchX = 41;
+    static constexpr int kPitchY = 60;
+    static constexpr int kOriginX = 0;
+    static constexpr int kOriginY = 214;
 
-    c.fillChamferRect(8, 6, 100, 48, 6, dark);
-    c.drawChamferRect(8, 6, 100, 48, 6, 1, dim);
-    c.drawTextCentered(58, 22, "НАЗАД", 2, pri, 1);
-    c.drawTextCentered(205, 22, "ВОПРОС", 2, pri, 1);
-    c.fillChamferRect(302, 6, 100, 48, 6, pri);
-    c.drawTextCentered(352, 22, "ОТПР", 2, 0x0000, 1);
+    c.fillChamferRect(8, 8, 100, 48, 6, dark);
+    c.drawChamferRect(8, 8, 100, 48, 6, 1, dim);
+    c.drawTextCentered(58, 24, "НАЗАД", 2, pri, 1);
+    c.drawTextCentered(205, 24, "ВОПРОС", 2, pri, 1);
+    c.fillChamferRect(302, 8, 100, 48, 6, pri);
+    c.drawTextCentered(352, 24, "ОТПР", 2, 0x0000, 1);
 
-    // Compact 2-line draft — frees vertical room for big keys
-    c.fillChamferRect(8, 60, 394, 76, 8, dark);
-    c.drawChamferRect(8, 60, 394, 76, 8, 1, pri);
+    c.fillChamferRect(8, 64, 394, 136, 8, dark);
+    c.drawChamferRect(8, 64, 394, 136, 8, 1, pri);
 
-    char lines[2][80] = {};
+    char lines[4][80] = {};
     int curL = 0, col = 0;
     size_t bi = 0;
     for (size_t i = 0; i < _draftLen;) {
         size_t cl = utf8CharLen(static_cast<uint8_t>(_draft[i]));
         if (i + cl > _draftLen) break;
-        if (col >= 24 || bi + cl >= sizeof(lines[0]) - 2) {
+        if (col >= 26 || bi + cl >= sizeof(lines[0]) - 2) {
             lines[curL][bi] = '\0';
-            if (curL < 1) { ++curL; col = 0; bi = 0; }
+            if (curL < 3) { ++curL; col = 0; bi = 0; }
             else {
                 memcpy(lines[0], lines[1], sizeof(lines[0]));
-                lines[1][0] = '\0';
+                memcpy(lines[1], lines[2], sizeof(lines[0]));
+                memcpy(lines[2], lines[3], sizeof(lines[0]));
+                lines[3][0] = '\0';
                 col = 0; bi = 0;
             }
         }
@@ -828,35 +880,55 @@ void AiApp::renderKeyboard(Canvas &c, const ColorTheme &theme) {
     }
     if (bi + 1 < sizeof(lines[0])) lines[curL][bi++] = '_';
     lines[curL][bi] = '\0';
-    for (int l = 0; l <= curL && l < 2; ++l) {
-        c.drawText(20, 74 + l * 28, lines[l], 2, pri, 1);
+    for (int l = 0; l <= curL && l < 4; ++l) {
+        c.drawText(20, 78 + l * 28, lines[l], 2, pri, 1);
     }
 
-    const char *(*grid)[11] = kKbRu;
+    static const char *kRu10[3][10] = {
+        {"Й","Ц","У","К","Е","Н","Г","Ш","Щ","З"},
+        {"Ф","Ы","В","А","П","Р","О","Л","Д","Ж"},
+        {"Я","Ч","С","М","И","Т","Ь","Б","Ю","Э"}
+    };
+    static const char *kLo10[3][10] = {
+        {"q","w","e","r","t","y","u","i","o","p"},
+        {"a","s","d","f","g","h","j","k","l","-"},
+        {"z","x","c","v","b","n","m",".","!","?"}
+    };
+    static const char *kUp10[3][10] = {
+        {"Q","W","E","R","T","Y","U","I","O","P"},
+        {"A","S","D","F","G","H","J","K","L","-"},
+        {"Z","X","C","V","B","N","M",".","!","?"}
+    };
+    static const char *kSy10[3][10] = {
+        {"1","2","3","4","5","6","7","8","9","0"},
+        {"Х","Ъ","Ё",",",":","/","(",")","[","]"},
+        {"+","-","*","=","№","%","«","»","_","@"}
+    };
+    const char *(*grid)[10] = kRu10;
     const char *modeLabel = "АБВ";
-    if (_kbPage == KbPage::LOWER) { grid = kKbLower; modeLabel = "abc"; }
-    else if (_kbPage == KbPage::UPPER) { grid = kKbUpper; modeLabel = "ABC"; }
-    else if (_kbPage == KbPage::SYM) { grid = kKbSym; modeLabel = "123"; }
+    if (_kbPage == KbPage::LOWER) { grid = kLo10; modeLabel = "abc"; }
+    else if (_kbPage == KbPage::UPPER) { grid = kUp10; modeLabel = "ABC"; }
+    else if (_kbPage == KbPage::SYM) { grid = kSy10; modeLabel = "123"; }
 
     for (int r = 0; r < 3; ++r) {
         int ky = kOriginY + r * kPitchY;
-        for (int colIdx = 0; colIdx < 11; ++colIdx) {
+        for (int colIdx = 0; colIdx < kCols; ++colIdx) {
             int kx = kOriginX + colIdx * kPitchX;
-            c.fillChamferRect(kx, ky, kKeyW, kKeyH, 5, dark);
-            c.drawChamferRect(kx, ky, kKeyW, kKeyH, 5, 1, dim);
-            c.drawTextCentered(kx + kKeyW / 2, ky + 28, grid[r][colIdx], 2, pri, 1);
+            c.fillChamferRect(kx, ky, kKeyW, kKeyH, 4, dark);
+            c.drawChamferRect(kx, ky, kKeyW, kKeyH, 4, 1, dim);
+            c.drawTextCentered(kx + kKeyW / 2, ky + 18, grid[r][colIdx], 2, pri, 1);
         }
     }
 
-    c.fillChamferRect(5, 392, 110, 78, 7, dark);
-    c.drawChamferRect(5, 392, 110, 78, 7, 1, pri);
-    c.drawTextCentered(60, 420, modeLabel, 2, pri, 1);
-    c.fillChamferRect(122, 392, 166, 78, 7, dark);
-    c.drawChamferRect(122, 392, 166, 78, 7, 1, dim);
-    c.drawTextCentered(205, 420, "ПРОБЕЛ", 2, mid, 1);
-    c.fillChamferRect(295, 392, 110, 78, 7, dark);
-    c.drawChamferRect(295, 392, 110, 78, 7, 1, pri);
-    c.drawTextCentered(350, 420, "УДАЛ", 2, pri, 1);
+    c.fillChamferRect(4, 400, 110, 70, 6, dark);
+    c.drawChamferRect(4, 400, 110, 70, 6, 1, pri);
+    c.drawTextCentered(59, 424, modeLabel, 2, pri, 1);
+    c.fillChamferRect(120, 400, 170, 70, 6, dark);
+    c.drawChamferRect(120, 400, 170, 70, 6, 1, dim);
+    c.drawTextCentered(205, 424, "ПРОБЕЛ", 2, mid, 1);
+    c.fillChamferRect(296, 400, 110, 70, 6, dark);
+    c.drawChamferRect(296, 400, 110, 70, 6, 1, pri);
+    c.drawTextCentered(351, 424, "УДАЛ", 2, pri, 1);
 }
 
 void AiApp::runSelfTest() {
