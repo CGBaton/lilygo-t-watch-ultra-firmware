@@ -1,22 +1,51 @@
 # CGB ESP-LINK Device SDK (`esp_device_sdk`)
 
-Лёгкий header-only SDK для подключения самодельных устройств на **ESP32**, **ESP32-S3**, **ESP32-C3** (Arduino-ESP32 2.x и 3.x) и **ESP8266** к приложению **`ESP`** на часах **LilyGO T-Watch Ultra** по протоколу **ESP-NOW** (канал 1).
+Лёгкий header-only SDK для подключения самодельных устройств на **ESP32**, **ESP32-S3**, **ESP32-C3** (Arduino-ESP32 2.x и 3.x) и **ESP8266** к часам **LilyGO T-Watch Ultra**.
+
+Два независимых пути:
+
+1. **ESP-NOW** → приложение **`ESP`** на часах (бинарный протокол виджетов).
+2. **Wi‑Fi SoftAP + HTML** → приложение **`WI-FI`** на часах (устройство раздаёт AP `CGB-*` и отдаёт крошечную HTML-страницу управления; **без ESP-NOW и без прошивки часов под устройство**).
 
 ## Состав
 
-- `CgbEspProto.h` — описание структур и констант бинарного протокола CGB ESP-LINK v1 (без внешних зависимостей).
-- `CgbEspDevice.h` — класс `CgbEspDevice` для регистрации виджетов, приёма событий с часов и отправки команд обратно на часы.
-- `example_universal_device.ino` — готовый пример скетча.
+- `CgbEspProto.h` — бинарный протокол CGB ESP-LINK v1.
+- `CgbEspDevice.h` — класс `CgbEspDevice` (ESP-NOW виджеты).
+- `example_universal_device.ino` — пример ESP-NOW.
+- `CgbHtmlUi.h` — лёгкий SoftAP + WebServer helper для HTML-пути.
+- `example_html_device.ino` — SoftAP `CGB-LEDTEST` + HTML toggle для GPIO LED.
+- `CGB_ESP_AI_PROMPT.txt` — промпт для ИИ (ESP-NOW **и** HTML SoftAP).
 
-## Быстрый старт
+## Быстрый старт (ESP-NOW)
 
-1. Скопируйте `CgbEspProto.h` и `CgbEspDevice.h` в папку со своим скетчем (Arduino IDE) или в `include/` / `src/` (PlatformIO).
-2. Подключите `#include "CgbEspDevice.h"`, опишите нужные виджеты (до 16 штук) и вызовите `dev.begin("NAME", "DESC", true)`.
-3. В `loop()` регулярно вызывайте `dev.loop()`.
-4. Откройте приложение **`ESP`** на часах LilyGO T-Watch Ultra — устройство автоматически появится в списке доступных.
+1. Скопируйте `CgbEspProto.h` и `CgbEspDevice.h` в папку скетча.
+2. `#include "CgbEspDevice.h"`, опишите виджеты, `dev.begin("NAME", "DESC", true)`, в `loop()` вызывайте `dev.loop()`.
+3. На часах откройте **`ESP`** — устройство появится в списке.
 
-## Доступные виджеты и возможности
+## Быстрый старт (HTML SoftAP — рекомендуется для простых DIY)
 
-- **Виджеты на экране часов:** кнопки (`addButton`, `addCircleButton`), переключатели (`addToggle`, `addCircleToggle`), слайдеры (`addSlider`), карточки телеметрии (`addValue`), крестовина (`addDpad`), текстовый ввод с экранной клавиатуры (`addInput`).
-- **Флаги оформления:** половинная ширина (`WFLAG_HALF_WIDTH`), акцент темы (`WFLAG_ACCENT`), круглая форма (`WFLAG_CIRCLE`), произвольный цвет RGB565 (`WFLAG_COLOR`), блокировка (`WFLAG_DISABLED`).
-- **Обратные команды на часы:** уведомление-тост (`sendToast`), виброотклик DRV2605 (`vibrateWatch`), фонарик (`setWatchTorch`), яркость, смена темы и запрос телеметрии часов (`requestWatchInfo`: заряд батареи, яркость, тема и время RTC).
+1. Скопируйте `example_html_device.ino` (опционально `CgbHtmlUi.h`) и прошейте ESP.
+2. Устройство поднимает SoftAP с SSID **`CGB-...`** (или `CGB_...`), IP **`192.168.4.1`**, страница `/` или `/index.html`.
+3. На часах: **`WI-FI` → WIFI:ON → SCAN → tap CGB-*** — часы сами GET HTML и рисуют кнопки/тогглы/слайдеры.
+4. Тап на часах → HTTP GET/POST на `data-action` / form action; устройство отвечает JSON `{id,value,text}` или новым HTML.
+
+### Компактный CGB HTML dialect (не браузер!)
+
+Поддерживается часами:
+
+- `<title>` / `<h1>` — заголовок экрана
+- `<button data-id data-action data-color class="circle|half|accent|toggle">`
+- `<input type="checkbox|range|text" data-id data-action data-label data-color class="circle|half">`
+- `<div class="value" data-id data-label>` / `<span data-id>`
+- `<form method="POST" action="/api/...">` — action/method по умолчанию для детей
+- маркеры страницы: `<!-- cgb-ui -->` или `<meta name="cgb-control" content="1">`
+- игнор script/CSS (кроме крошечных inline-подсказок в class/data-*)
+- лимит HTML ~12 KB; до 16 виджетов
+
+Пароль SoftAP: лучше **open AP**; иначе часы пробуют `12345678`, затем экранную клавиатуру.
+
+## Доступные виджеты (ESP-NOW)
+
+- Кнопки / круги / тогглы / слайдеры / value / D-pad / input.
+- Флаги: `WFLAG_HALF_WIDTH`, `WFLAG_ACCENT`, `WFLAG_CIRCLE`, `WFLAG_COLOR`, `WFLAG_DISABLED`.
+- Обратные команды на часы: toast, haptic, torch, brightness, theme, `requestWatchInfo`.

@@ -135,8 +135,10 @@ static void handleSerialCommand(const char *cmd) {
         g_ui.chatApp().runSelfTest();
     } else if (strcmp(cmd, "ESPTEST") == 0) {
         g_ui.espApp().runSelfTest(g_hw, g_themes);
+    } else if (strcmp(cmd, "WEBTEST") == 0) {
+        g_ui.wifiApp().runWebSelfTest();
     } else if (cmd[0] != '\0') {
-        Serial.printf("[CMD] Unknown: %s (cmds: SETTIME, GETTIME, WIFISCAN, LORATEST, NOTESTEST, CHATTEST, ESPTEST)\n", cmd);
+        Serial.printf("[CMD] Unknown: %s (cmds: SETTIME, GETTIME, WIFISCAN, LORATEST, NOTESTEST, CHATTEST, ESPTEST, WEBTEST)\n", cmd);
     }
 }
 

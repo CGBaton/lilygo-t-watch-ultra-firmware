@@ -634,7 +634,7 @@ void WatchUI::render() {
             _calcApp.render(c, theme);
             break;
         case Screen::APP_WIFI:
-            if (!_wifiApp.isKeyboardOpen()) {
+            if (!_wifiApp.isOverlayOpen()) {
                 drawHeader(c, "WI-FI", timeHdr);
             }
             _wifiApp.render(c, theme, _themes);

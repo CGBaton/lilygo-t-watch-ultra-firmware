@@ -56,6 +56,7 @@ public:
     NotesApp &notesApp() { return _notesApp; }
     ChatApp  &chatApp()  { return _chatApp; }
     EspApp   &espApp()   { return _espApp; }
+    WifiApp  &wifiApp()  { return _wifiApp; }
 
 private:
     struct Rect {

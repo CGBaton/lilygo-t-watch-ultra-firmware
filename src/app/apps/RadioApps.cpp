@@ -111,6 +111,45 @@ void WifiApp::onEnter() {
     _kbOpen = false;
 }
 
+bool WifiApp::isCgbDeviceSsid(const char *ssid) {
+    if (!ssid || !*ssid) return false;
+    return (strncmp(ssid, "CGB-", 4) == 0) || (strncmp(ssid, "CGB_", 4) == 0);
+}
+
+void WifiApp::scheduleHtmlProbe() {
+    _htmlProbePending = true;
+    _htmlProbeAtMs = millis() + 350; // let SoftAP DHCP / HTTP settle
+}
+
+void WifiApp::tryHtmlProbe() {
+    _htmlProbePending = false;
+    if (WiFi.status() != WL_CONNECTED) return;
+
+    IPAddress gw = WiFi.gatewayIP();
+    IPAddress lip = WiFi.localIP();
+    char host[24];
+    // Prefer SoftAP classic gateway when on 192.168.4.x, else use DHCP gateway
+    if (lip[0] == 192 && lip[1] == 168 && lip[2] == 4) {
+        snprintf(host, sizeof(host), "192.168.4.1");
+    } else if (gw != IPAddress((uint32_t)0)) {
+        snprintf(host, sizeof(host), "%u.%u.%u.%u", gw[0], gw[1], gw[2], gw[3]);
+    } else {
+        snprintf(host, sizeof(host), "192.168.4.1");
+    }
+
+    snprintf(_statusMsg, sizeof(_statusMsg), "PROBE HTML %s", host);
+    Serial.printf("[WIFI] HTML probe http://%s/ (ssid=%s)\n", host, WiFi.SSID().c_str());
+    bool ok = _html.fetchFromSoftAp(host);
+    if (ok) {
+        snprintf(_statusMsg, sizeof(_statusMsg), "HTML CTRL %d", _html.widgetCount());
+        Serial.printf("[WIFI] CGB HTML control page OK widgets=%d title=%s\n",
+                      _html.widgetCount(), _html.pageTitle());
+    } else {
+        Serial.println("[WIFI] No CGB HTML control page (normal router / non-CGB AP)");
+        // Keep normal WI-FI UI; status already shows IP from update()
+    }
+}
+
 void WifiApp::setEnabled(bool on) {
     if (on == _enabled) return;
     _enabled = on;
@@ -126,10 +165,14 @@ void WifiApp::setEnabled(bool on) {
         _connecting = false;
         _ntpSyncing = false;
         _netCount = 0;
+        _html.close();
+        _htmlProbePending = false;
         snprintf(_statusMsg, sizeof(_statusMsg), "STARTING WI-FI...");
         // Defer scan 180 ms non-blockingly so ESP32-S3 STA radio fully starts before scan
         _pendingScanAtMs = millis() + 180;
     } else {
+        _html.close();
+        _htmlProbePending = false;
         WiFi.scanDelete();
         WiFi.disconnect(false, false);
         WiFi.mode(WIFI_OFF);
@@ -181,12 +224,15 @@ void WifiApp::startScan() {
 void WifiApp::startConnect(const char *ssid, const char *pass) {
     if (!_enabled || !ssid || !*ssid) return;
     _pendingScanAtMs = 0;
+    _html.close();
+    _htmlProbePending = false;
     if (_scanning) {
         WiFi.scanDelete();
         _scanning = false;
     }
+    _joinIsCgbDevice = isCgbDeviceSsid(ssid);
     saveCreds(ssid, pass ? pass : "");
-    WiFi.setAutoReconnect(true);
+    WiFi.setAutoReconnect(!_joinIsCgbDevice); // SoftAP devices: no router-style reconnect storm
     WiFi.disconnect(false, false);
     if (pass && *pass) {
         WiFi.begin(ssid, pass);
@@ -256,15 +302,42 @@ bool WifiApp::update(HardwareManager &hw, ThemeManager &themes) {
         wl_status_t st = WiFi.status();
         if (st == WL_CONNECTED) {
             _connecting = false;
+            _cgbPassAttempt = 0;
             IPAddress ip = WiFi.localIP();
             snprintf(_statusMsg, sizeof(_statusMsg), "IP %u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+            scheduleHtmlProbe();
             dirty = true;
         } else if (st == WL_CONNECT_FAILED || st == WL_NO_SSID_AVAIL || (now - _connectStartMs > 12000)) {
-            _connecting = false;
-            WiFi.setAutoReconnect(false);
-            snprintf(_statusMsg, sizeof(_statusMsg), "CONNECT FAILED");
-            dirty = true;
+            // CGB SoftAP common-password fallback: empty → 12345678 → keyboard
+            if (_joinIsCgbDevice && _cgbPassAttempt == 0 &&
+                (_passBuf[0] == '\0') &&
+                (strcmp(_savedPass, "12345678") != 0)) {
+                _cgbPassAttempt = 1;
+                Serial.println("[WIFI] CGB SoftAP: retry with default pass 12345678");
+                startConnect(_targetSsid, "12345678");
+                dirty = true;
+            } else {
+                _connecting = false;
+                WiFi.setAutoReconnect(false);
+                snprintf(_statusMsg, sizeof(_statusMsg), "CONNECT FAILED");
+                if (_joinIsCgbDevice) {
+                    // Open on-watch keyboard for custom SoftAP password
+                    _kbPage = 0;
+                    _kbOpen = true;
+                    _passBuf[0] = '\0';
+                }
+                dirty = true;
+            }
         }
+    }
+
+    // Deferred SoftAP HTML control probe after join
+    if (_htmlProbePending && static_cast<int32_t>(now - _htmlProbeAtMs) >= 0) {
+        tryHtmlProbe();
+        dirty = true;
+    }
+    if (_html.active() && _html.update()) {
+        dirty = true;
     }
 
     // Non-blocking NTP completion check
@@ -287,6 +360,14 @@ bool WifiApp::update(HardwareManager &hw, ThemeManager &themes) {
 }
 
 bool WifiApp::handleTouch(const TouchEvent &ev, HardwareManager &hw, ThemeManager &themes) {
+    if (_html.active()) {
+        // HTML control consumes gestures; ESC/swipe-back returns to WI-FI list (stay connected)
+        if (_html.handleTouch(ev)) {
+            snprintf(_statusMsg, sizeof(_statusMsg), "HTML CLOSED");
+        }
+        return false;
+    }
+
     if (_kbOpen) {
         if (ev.type == GestureType::SWIPE_RIGHT) {
             _kbOpen = false;
@@ -351,8 +432,14 @@ bool WifiApp::handleTouch(const TouchEvent &ev, HardwareManager &hw, ThemeManage
             if (rectHit(x, y, 20, ry, 370, 54)) {
                 strncpy(_targetSsid, _nets[idx].ssid, sizeof(_targetSsid) - 1);
                 _targetSsid[sizeof(_targetSsid) - 1] = '\0';
+                _cgbPassAttempt = 0;
                 if (!_nets[idx].encrypted) {
                     startConnect(_targetSsid, "");
+                } else if (isCgbDeviceSsid(_targetSsid) && strcmp(_targetSsid, _savedSsid) != 0) {
+                    // Prefer common SoftAP default before opening keyboard
+                    _passBuf[0] = '\0';
+                    strncpy(_passBuf, "12345678", sizeof(_passBuf) - 1);
+                    startConnect(_targetSsid, _passBuf);
                 } else {
                     if (strcmp(_targetSsid, _savedSsid) == 0) {
                         strncpy(_passBuf, _savedPass, sizeof(_passBuf) - 1);
@@ -433,11 +520,21 @@ bool WifiApp::handleKeyboardTouch(int x, int y, HardwareManager &hw) {
 }
 
 void WifiApp::render(Canvas &c, const ColorTheme &theme, const ThemeManager &themes) {
-    if (_kbOpen) {
+    if (_html.active()) {
+        _html.render(c, theme);
+    } else if (_kbOpen) {
         renderKeyboard(c, theme);
     } else {
         renderMain(c, theme, themes);
     }
+}
+
+void WifiApp::runWebSelfTest() {
+    Serial.println("=== WIFI HTML CONTROL SELF-TEST (WEBTEST) ===");
+    bool parseOk = CgbHtmlControl::runParseSelfTest();
+    Serial.printf("[TEST] WifiApp HTML path wired: OK (htmlActive=%d)\n", _html.active() ? 1 : 0);
+    Serial.printf("[TEST] OVERALL: %s\n", parseOk ? "PASS" : "FAIL");
+    Serial.println("=== WIFI HTML CONTROL SELF-TEST DONE ===");
 }
 
 void WifiApp::renderMain(Canvas &c, const ColorTheme &theme, const ThemeManager &themes) {
@@ -490,6 +587,7 @@ void WifiApp::renderMain(Canvas &c, const ColorTheme &theme, const ThemeManager 
             if (idx >= _netCount) break;
             int ry = 194 + row * 60;
             bool isCur = connected && (WiFi.SSID() == _nets[idx].ssid);
+            bool isCgb = isCgbDeviceSsid(_nets[idx].ssid);
 
             c.fillChamferRect(20, ry, 370, 54, 10, isCur ? cActive : cSurface);
             c.drawChamferRect(20, ry, 370, 54, 10, isCur ? 2 : 1, isCur ? cPrimary : cBorder);
@@ -499,12 +597,13 @@ void WifiApp::renderMain(Canvas &c, const ColorTheme &theme, const ThemeManager 
             ssidShort[20] = '\0';
             c.drawText(32, ry + 10, ssidShort, 2, cPrimary, 1);
 
-            char meta[36];
-            snprintf(meta, sizeof(meta), "CH%-2ld %ldDBM %s",
+            char meta[40];
+            snprintf(meta, sizeof(meta), "CH%-2ld %ldDBM %s%s",
                      static_cast<long>(_nets[idx].channel),
                      static_cast<long>(_nets[idx].rssi),
-                     _nets[idx].encrypted ? "WPA" : "OPEN");
-            c.drawText(32, ry + 34, meta, 1, cDim, 1);
+                     _nets[idx].encrypted ? "WPA" : "OPEN",
+                     isCgb ? " HTML" : "");
+            c.drawText(32, ry + 34, meta, 1, isCgb ? cMid : cDim, 1);
 
             drawRssiBars(c, 348, ry + 18, _nets[idx].rssi, cPrimary, cDim);
         }

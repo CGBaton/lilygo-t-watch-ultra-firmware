@@ -3,11 +3,13 @@
 #include "../../gfx/Canvas.h"
 #include "../../hw/HardwareManager.h"
 #include "../ThemeManager.h"
+#include "CgbHtmlControl.h"
 
 #include <RadioLib.h>
 
 // ============================================================================
 // 1. Real ESP32-S3 Wi-Fi Scanner, Connect + On-Screen Keyboard & NTP Sync
+//    + SoftAP CGB HTML control pages (reverse of NOTES captive portal)
 // ============================================================================
 class WifiApp {
 public:
@@ -21,7 +23,12 @@ public:
     void render(Canvas &c, const ColorTheme &theme, const ThemeManager &themes);
 
     bool isEnabled() const      { return _enabled; }
-    bool isKeyboardOpen() const { return _kbOpen; }
+    bool isKeyboardOpen() const { return _kbOpen || _html.keyboardOpen(); }
+    bool isHtmlControlOpen() const { return _html.active(); }
+    bool isOverlayOpen() const { return isKeyboardOpen() || isHtmlControlOpen(); }
+
+    // Serial diagnostic: parse fixture HTML → widgets (no radio)
+    void runWebSelfTest();
 
 private:
     struct NetEntry {
@@ -37,6 +44,9 @@ private:
     void startNtpSync();
     void loadSavedCreds();
     void saveCreds(const char *ssid, const char *pass);
+    void scheduleHtmlProbe();
+    void tryHtmlProbe();
+    static bool isCgbDeviceSsid(const char *ssid);
 
     bool handleKeyboardTouch(int x, int y, HardwareManager &hw);
     void renderMain(Canvas &c, const ColorTheme &theme, const ThemeManager &themes);
@@ -65,6 +75,13 @@ private:
     uint8_t _kbPage = 0; // 0=lower, 1=upper, 2=digits/sym
     char _targetSsid[33] = {0};
     char _passBuf[65] = {0};
+
+    // SoftAP HTML control (after successful join)
+    CgbHtmlControl _html;
+    bool     _htmlProbePending = false;
+    uint32_t _htmlProbeAtMs    = 0;
+    uint8_t  _cgbPassAttempt   = 0; // 0=empty/user, 1=tried 12345678
+    bool     _joinIsCgbDevice  = false;
 };
 
 // ============================================================================
