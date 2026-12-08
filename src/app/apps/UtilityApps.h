@@ -74,20 +74,4 @@ private:
     uint32_t _lastRenderMs = 0;
 };
 
-// ============================================================================
-// 3. Pure AMOLED Flashlight (Torch)
-// ============================================================================
-class TorchApp {
-public:
-    TorchApp();
-
-    void onEnter(HardwareManager &hw, const ThemeManager &themes);
-    void onExit(HardwareManager &hw, const ThemeManager &themes);
-    bool handleTouch(const TouchEvent &ev, HardwareManager &hw, const ThemeManager &themes);
-    void render(Canvas &c);
-
-private:
-    void applyLevel(HardwareManager &hw);
-
-    uint8_t _levelIdx = 2; // 0=25%, 1=50%, 2=75%, 3=100%
-};
+// TorchApp removed — grid slot is Google AI (AiApp). ESP remote torch remains in EspApp.

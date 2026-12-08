@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">CGB AI</string>
+    <string name="subtitle">Часы ↔ телефон · BLE · интернет на телефоне</string>
+    <string name="connect">Подключить</string>
+    <string name="disconnect">Отключить</string>
+    <string name="status_idle">Ожидание</string>
+    <string name="answer_placeholder">Ответ для часов появится здесь</string>
+    <string name="hint_api">Без ключа — Википедия. Опционально OpenAI sk-…</string>
+    <string name="save_key">Сохранить ключ</string>
+    <string name="api_hint">sk-… необязательно</string>
+</resources>

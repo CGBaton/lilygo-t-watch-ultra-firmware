@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Exact CGB CAD polygons from lilygo CgbBrand.cpp (aspect 3.852 : 1).
+     B = outer loop + lower hole (evenOdd), same as watch drawCgbLogo. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="154dp"
+    android:height="40dp"
+    android:viewportWidth="3852"
+    android:viewportHeight="1000">
+    <!-- C -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M0,275 L260,0 L1377,0 L1213,205 L280,205 L150,365 L150,655 L290,805 L1246,805 L1180,1000 L230,1000 L0,755 Z" />
+    <!-- G -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M1213,275 L1459,0 L2574,0 L2410,205 L1508,205 L1377,360 L1377,665 L1508,805 L2377,805 L2443,720 L2443,605 L1770,605 L1852,415 L2475,415 L2623,570 L2623,770 L2426,1000 L1443,1000 L1213,755 Z" />
+    <!-- B outer + hole (watch kPolyBOuter / kPolyBHole) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M2492,205 L2656,0 L3607,0 L3803,225 L3803,375 L3754,440 L3754,505 L3852,590 L3852,770 L3672,1000 L2656,1000 L2648,555 L2754,415 L3574,415 L3639,345 L3639,265 L3574,205 Z
+                          M2820,605 L3640,605 L3688,705 L3640,805 L2820,805 Z" />
+</vector>
