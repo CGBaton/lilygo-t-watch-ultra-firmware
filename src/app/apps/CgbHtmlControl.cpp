@@ -229,24 +229,43 @@ const char *CgbHtmlControl::tagEnd(const char *tag, size_t tagLen) {
     return tag ? (tag + tagLen) : nullptr;
 }
 
+void CgbHtmlControl::stripTagsToText(const char *src, char *dst, size_t dstCap) {
+    if (!dst || dstCap == 0) return;
+    dst[0] = '\0';
+    if (!src) return;
+    size_t n = 0;
+    bool inTag = false;
+    for (const char *p = src; *p && n + 1 < dstCap; ++p) {
+        char ch = *p;
+        if (ch == '<') { inTag = true; continue; }
+        if (ch == '>') { inTag = false; continue; }
+        if (inTag) continue;
+        if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
+        // collapse spaces
+        if (ch == ' ' && (n == 0 || dst[n - 1] == ' ')) continue;
+        dst[n++] = ch;
+    }
+    while (n > 0 && isspace(static_cast<unsigned char>(dst[n - 1]))) --n;
+    dst[n] = '\0';
+}
+
 void CgbHtmlControl::innerText(const char *openEnd, const char *closeName, char *out, size_t outCap) {
     out[0] = '\0';
     if (!openEnd || !closeName) return;
     char closePat[24];
     snprintf(closePat, sizeof(closePat), "</%s", closeName);
     const char *close = cgbStrCaseStr(openEnd, closePat);
-    if (!close) return;
-    // skip leading whitespace
-    while (*openEnd && isspace(static_cast<unsigned char>(*openEnd)) && openEnd < close) ++openEnd;
-    size_t n = 0;
-    while (openEnd < close && n + 1 < outCap) {
-        char ch = *openEnd++;
-        if (ch == '<') break;
-        if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
-        out[n++] = ch;
+    if (!close) {
+        // Self-closing / truncated — take a short plain run
+        stripTagsToText(openEnd, out, outCap);
+        return;
     }
-    while (n > 0 && isspace(static_cast<unsigned char>(out[n - 1]))) --n;
-    out[n] = '\0';
+    size_t rawLen = static_cast<size_t>(close - openEnd);
+    char raw[96];
+    size_t copyN = (rawLen < sizeof(raw) - 1) ? rawLen : (sizeof(raw) - 1);
+    memcpy(raw, openEnd, copyN);
+    raw[copyN] = '\0';
+    stripTagsToText(raw, out, outCap);
 }
 
 bool CgbHtmlControl::looksLikeCgbControl(const char *html, size_t len, bool looseDetect) {
@@ -289,8 +308,12 @@ void CgbHtmlControl::reset() {
     _inputIdx = -1;
     _draft[0] = '\0';
     _draftLen = 0;
+    _dragScrollLastY = -1;
     _toast[0] = '\0';
     _toastUntilMs = 0;
+    _skippedTags = 0;
+    _htmlBytes = 0;
+    _hitWidgetCap = false;
     // Keep lastError across reset only when explicitly cleared by callers
 }
 
@@ -302,7 +325,13 @@ void CgbHtmlControl::addWidget(WidgetType type, const char *idStr, const char *l
                                const char *action, const char *method,
                                int16_t minV, int16_t maxV, int16_t step, int16_t value,
                                const char *text, uint8_t flags, uint16_t color565) {
-    if (_widgetCount >= MAX_WIDGETS) return;
+    if (_widgetCount >= MAX_WIDGETS) {
+        _hitWidgetCap = true;
+        ++_skippedTags;
+        Serial.printf("[HTML] SKIP widget CAP type=%u label='%s'\n",
+                      static_cast<unsigned>(type), label ? label : "");
+        return;
+    }
     Widget &w = _widgets[_widgetCount];
     memset(&w, 0, sizeof(w));
     w.id = static_cast<uint8_t>(_widgetCount);
@@ -322,7 +351,7 @@ void CgbHtmlControl::addWidget(WidgetType type, const char *idStr, const char *l
     if ((flags & F_COLOR) && color565 != 0) {
         w.minVal = static_cast<int16_t>(color565); // RGB565 stored in minVal like EspApp
     }
-    copyTrunc(w.label, sizeof(w.label), label && label[0] ? label : (idStr ? idStr : "CTRL"));
+    copyTrunc(w.label, sizeof(w.label), label && label[0] ? label : (idStr && idStr[0] ? idStr : "CTRL"));
     copyTrunc(w.text, sizeof(w.text), text ? text : "");
     if (action && action[0]) copyTrunc(w.action, sizeof(w.action), action);
     else if (_formAction[0]) copyTrunc(w.action, sizeof(w.action), _formAction);
@@ -334,11 +363,44 @@ void CgbHtmlControl::addWidget(WidgetType type, const char *idStr, const char *l
     if (method && method[0]) copyTrunc(w.method, sizeof(w.method), method);
     else if (_formMethod[0]) copyTrunc(w.method, sizeof(w.method), _formMethod);
     else copyTrunc(w.method, sizeof(w.method), "POST");
+    Serial.printf("[HTML] +W[%d] type=%u id=%u flags=0x%02X label='%s' action='%s'\n",
+                  _widgetCount, static_cast<unsigned>(w.type), w.id, w.flags, w.label, w.action);
     ++_widgetCount;
+}
+
+void CgbHtmlControl::densityPackButtons() {
+    // Pack consecutive plain (non-circle) buttons/toggles side-by-side so more fit on-screen
+    for (int i = 0; i + 1 < _widgetCount; ++i) {
+        Widget &a = _widgets[i];
+        Widget &b = _widgets[i + 1];
+        bool aBtn = (a.type == WidgetType::BUTTON || a.type == WidgetType::TOGGLE) &&
+                    !(a.flags & F_CIRCLE);
+        bool bBtn = (b.type == WidgetType::BUTTON || b.type == WidgetType::TOGGLE) &&
+                    !(b.flags & F_CIRCLE);
+        if (aBtn && bBtn) {
+            a.flags |= F_HALF;
+            b.flags |= F_HALF;
+            ++i; // skip pair partner
+        }
+    }
+}
+
+void CgbHtmlControl::logParsedWidgets() const {
+    Serial.printf("[HTML] parsed widgets=%d skipped=%d bytes=%d contentH=%d viewportH=%d cap=%d\n",
+                  _widgetCount, _skippedTags, _htmlBytes, _contentHeight, kViewportH,
+                  _hitWidgetCap ? 1 : 0);
+    for (int i = 0; i < _widgetCount; ++i) {
+        const Widget &w = _widgets[i];
+        Serial.printf("[HTML]  [%d] y=%d h=%d type=%u '%s'\n",
+                      i, w.y, w.h, static_cast<unsigned>(w.type), w.label);
+    }
 }
 
 bool CgbHtmlControl::parseHtml(const char *html, size_t len) {
     _widgetCount = 0;
+    _skippedTags = 0;
+    _hitWidgetCap = false;
+    _htmlBytes = static_cast<int>(len);
     _title[0] = '\0';
     _formAction[0] = '\0';
     copyTrunc(_formMethod, sizeof(_formMethod), "POST");
@@ -400,16 +462,25 @@ bool CgbHtmlControl::parseHtml(const char *html, size_t len) {
         if (tagLen > 7 && strncasecmp(tag + 1, "button", 6) == 0 &&
             (tag[7] == '>' || isspace(static_cast<unsigned char>(tag[7])) || tag[7] == '/')) {
             char id[24] = {}, action[48] = {}, method[8] = {}, href[48] = {}, label[24] = {};
+            char aria[24] = {}, title[24] = {}, valueStr[32] = {};
             uint8_t flags = 0;
             uint16_t color565 = 0;
             attrEq(tag, tagLen, "data-id", id, sizeof(id));
+            if (!id[0]) attrEq(tag, tagLen, "id", id, sizeof(id));
+            if (!id[0]) attrEq(tag, tagLen, "name", id, sizeof(id));
             attrEq(tag, tagLen, "data-action", action, sizeof(action));
             attrEq(tag, tagLen, "data-method", method, sizeof(method));
-            attrEq(tag, tagLen, "href", href, sizeof(href));
+            attrEq(tag, tagLen, "formaction", href, sizeof(href));
+            if (!href[0]) attrEq(tag, tagLen, "href", href, sizeof(href));
+            attrEq(tag, tagLen, "aria-label", aria, sizeof(aria));
+            attrEq(tag, tagLen, "title", title, sizeof(title));
+            attrEq(tag, tagLen, "value", valueStr, sizeof(valueStr));
             readFlags(flags, color565);
             innerText(p, "button", label, sizeof(label));
+            if (!label[0] && valueStr[0]) copyTrunc(label, sizeof(label), valueStr);
+            if (!label[0] && aria[0]) copyTrunc(label, sizeof(label), aria);
+            if (!label[0] && title[0]) copyTrunc(label, sizeof(label), title);
             if (!action[0] && href[0]) copyTrunc(action, sizeof(action), href);
-            // checkbox-like toggle if class has toggle
             char cls[64] = {};
             attrEq(tag, tagLen, "class", cls, sizeof(cls));
             WidgetType wt = classHas(cls, "toggle") ? WidgetType::TOGGLE : WidgetType::BUTTON;
@@ -420,6 +491,32 @@ bool CgbHtmlControl::parseHtml(const char *html, size_t len) {
             if (classHas(cls, "on")) val = 1;
             addWidget(wt, id, label, action, method[0] ? method : "POST",
                       0, 1, 1, val, "", flags, color565);
+            continue;
+        }
+
+        // <a href="/api/...">LABEL</a> treated as button when it looks like a control
+        if (tagLen > 3 && (tag[1] == 'a' || tag[1] == 'A') &&
+            (tag[2] == '>' || isspace(static_cast<unsigned char>(tag[2])))) {
+            char href[48] = {}, id[24] = {}, action[48] = {}, label[24] = {}, cls[64] = {};
+            uint8_t flags = 0;
+            uint16_t color565 = 0;
+            attrEq(tag, tagLen, "href", href, sizeof(href));
+            attrEq(tag, tagLen, "data-id", id, sizeof(id));
+            attrEq(tag, tagLen, "data-action", action, sizeof(action));
+            attrEq(tag, tagLen, "class", cls, sizeof(cls));
+            readFlags(flags, color565);
+            bool looksCtrl = action[0] || id[0] || classHas(cls, "button") || classHas(cls, "btn") ||
+                             classHas(cls, "circle") || classHas(cls, "toggle") ||
+                             (href[0] == '/') || cgbStrCaseStr(href, "api");
+            if (looksCtrl) {
+                innerText(p, "a", label, sizeof(label));
+                if (!action[0] && href[0] && href[0] != '#') copyTrunc(action, sizeof(action), href);
+                WidgetType wt = classHas(cls, "toggle") ? WidgetType::TOGGLE : WidgetType::BUTTON;
+                addWidget(wt, id, label[0] ? label : "LINK", action, "GET",
+                          0, 1, 1, 0, "", flags, color565);
+            } else {
+                ++_skippedTags;
+            }
             continue;
         }
 
@@ -434,14 +531,23 @@ bool CgbHtmlControl::parseHtml(const char *html, size_t len) {
             if (!id[0]) attrEq(tag, tagLen, "id", id, sizeof(id));
             if (!id[0]) attrEq(tag, tagLen, "name", id, sizeof(id));
             attrEq(tag, tagLen, "data-action", action, sizeof(action));
+            if (!action[0]) attrEq(tag, tagLen, "formaction", action, sizeof(action));
             attrEq(tag, tagLen, "data-method", method, sizeof(method));
             attrEq(tag, tagLen, "data-label", label, sizeof(label));
+            if (!label[0]) attrEq(tag, tagLen, "aria-label", label, sizeof(label));
+            if (!label[0]) attrEq(tag, tagLen, "title", label, sizeof(label));
             if (!label[0]) attrEq(tag, tagLen, "name", label, sizeof(label));
             attrEq(tag, tagLen, "value", valueStr, sizeof(valueStr));
             attrEq(tag, tagLen, "min", minS, sizeof(minS));
             attrEq(tag, tagLen, "max", maxS, sizeof(maxS));
             attrEq(tag, tagLen, "step", stepS, sizeof(stepS));
             readFlags(flags, color565);
+
+            if (ieq(type, "hidden") || ieq(type, "file") || ieq(type, "password") ||
+                ieq(type, "image") || ieq(type, "file")) {
+                ++_skippedTags;
+                continue;
+            }
 
             if (ieq(type, "checkbox")) {
                 bool checked = (cgbStrCaseStr(tag, "checked") != nullptr);
@@ -456,10 +562,20 @@ bool CgbHtmlControl::parseHtml(const char *html, size_t len) {
                 if (!label[0]) copyTrunc(label, sizeof(label), id[0] ? id : "SLIDER");
                 addWidget(WidgetType::SLIDER, id, label, action, method[0] ? method : "POST",
                           mn, mx, st, val, "", flags & (F_ACCENT | F_HALF), 0);
-            } else if (ieq(type, "text") || type[0] == '\0' || ieq(type, "search")) {
+            } else if (ieq(type, "button") || ieq(type, "submit") || ieq(type, "reset")) {
+                // Common DIY pattern: <input type="button" value="LED ON">
+                if (!label[0] && valueStr[0]) copyTrunc(label, sizeof(label), valueStr);
+                if (!label[0]) copyTrunc(label, sizeof(label), id[0] ? id : "BTN");
+                addWidget(WidgetType::BUTTON, id, label, action, method[0] ? method : "POST",
+                          0, 1, 1, 0, "", flags, color565);
+            } else if (ieq(type, "text") || type[0] == '\0' || ieq(type, "search") ||
+                       ieq(type, "number") || ieq(type, "tel") || ieq(type, "url")) {
                 if (!label[0]) copyTrunc(label, sizeof(label), id[0] ? id : "INPUT");
                 addWidget(WidgetType::TEXTIN, id, label, action, method[0] ? method : "POST",
                           0, 0, 1, 0, valueStr, flags & (F_HALF | F_ACCENT), 0);
+            } else {
+                Serial.printf("[HTML] SKIP input type='%s'\n", type[0] ? type : "(empty)");
+                ++_skippedTags;
             }
             continue;
         }
@@ -474,7 +590,8 @@ bool CgbHtmlControl::parseHtml(const char *html, size_t len) {
             attrEq(tag, tagLen, "class", cls, sizeof(cls));
             attrEq(tag, tagLen, "data-id", id, sizeof(id));
             attrEq(tag, tagLen, "data-label", label, sizeof(label));
-            bool isValue = classHas(cls, "value") || (id[0] && isSpan);
+            bool isValue = classHas(cls, "value") || (id[0] && isSpan) ||
+                           classHas(cls, "status") || classHas(cls, "telemetry");
             if (!isValue) continue;
             innerText(p, isDiv ? "div" : "span", text, sizeof(text));
             if (!label[0]) copyTrunc(label, sizeof(label), id[0] ? id : "VALUE");
@@ -484,15 +601,21 @@ bool CgbHtmlControl::parseHtml(const char *html, size_t len) {
         }
     }
 
+    densityPackButtons();
     rebuildLayout();
+    logParsedWidgets();
     return _widgetCount > 0;
 }
 
 void CgbHtmlControl::rebuildLayout() {
-    auto heightOf = [](const Widget &item, bool paired) -> int {
+    // Compact circle height when many widgets so more fit before scrolling
+    const int circleFull = (_widgetCount >= 6) ? 120 : ((_widgetCount >= 4) ? 148 : 188);
+    const int circleHalf = (_widgetCount >= 6) ? 100 : ((_widgetCount >= 4) ? 120 : 156);
+
+    auto heightOf = [&](const Widget &item, bool paired) -> int {
         if ((item.type == WidgetType::BUTTON || item.type == WidgetType::TOGGLE) &&
             (item.flags & F_CIRCLE)) {
-            return paired ? 156 : 188;
+            return paired ? circleHalf : circleFull;
         }
         switch (item.type) {
             case WidgetType::SLIDER: return 84;
@@ -562,8 +685,18 @@ bool CgbHtmlControl::loadHtml(const char *html, size_t len, const char *baseHost
     }
     _active = true;
     _dirty = true;
+    _scrollY = 0;
     _lastError[0] = '\0';
     _lastHttpCode = 200;
+    if (_contentHeight > kViewportH) {
+        char tip[40];
+        snprintf(tip, sizeof(tip), "SCROLL %d CTRLS", _widgetCount);
+        copyTrunc(_toast, sizeof(_toast), tip);
+        _toastUntilMs = millis() + 2200;
+    } else if (_hitWidgetCap) {
+        copyTrunc(_toast, sizeof(_toast), "MAX 24 WIDGETS");
+        _toastUntilMs = millis() + 2200;
+    }
     return true;
 }
 
@@ -928,9 +1061,27 @@ bool CgbHtmlControl::handleControlTouch(const TouchEvent &ev) {
                 if (w.type == WidgetType::SLIDER &&
                     hitRect(ev.startX, ev.startY, w.x + 54, sy + 32, w.w - 108, w.h - 32)) {
                     _dragSliderIdx = static_cast<int8_t>(i);
+                    _dragScrollLastY = -1;
                     applySliderFromX(w, ev.x, false);
                     return false;
                 }
+            }
+            // Vertical drag scroll for long pages (finger moved mostly vertically)
+            int maxScroll = (_contentHeight > kViewportH) ? (_contentHeight - kViewportH) : 0;
+            if (maxScroll > 0) {
+                int dyFinger = ev.y - ((_dragScrollLastY >= 0) ? _dragScrollLastY : ev.startY);
+                if (_dragScrollLastY < 0) {
+                    int totalDy = ev.y - ev.startY;
+                    int totalDx = ev.x - ev.startX;
+                    if (abs(totalDy) < 12 || abs(totalDy) < abs(totalDx)) {
+                        return false;
+                    }
+                }
+                _scrollY -= dyFinger; // drag content with finger
+                if (_scrollY < 0) _scrollY = 0;
+                if (_scrollY > maxScroll) _scrollY = maxScroll;
+                _dragScrollLastY = ev.y;
+                _dirty = true;
             }
         }
         return false;
@@ -942,6 +1093,7 @@ bool CgbHtmlControl::handleControlTouch(const TouchEvent &ev) {
             _dragSliderIdx = -1;
         }
         _heldBtnIdx = -1;
+        _dragScrollLastY = -1;
         return false;
     }
 
@@ -949,10 +1101,10 @@ bool CgbHtmlControl::handleControlTouch(const TouchEvent &ev) {
         int maxScroll = (_contentHeight > kViewportH) ? (_contentHeight - kViewportH) : 0;
         if (maxScroll > 0) {
             if (ev.type == GestureType::SWIPE_UP) {
-                _scrollY += 150;
+                _scrollY += 220;
                 if (_scrollY > maxScroll) _scrollY = maxScroll;
             } else {
-                _scrollY -= 150;
+                _scrollY -= 220;
                 if (_scrollY < 0) _scrollY = 0;
             }
             _dirty = true;
@@ -983,13 +1135,20 @@ bool CgbHtmlControl::handleControlTouch(const TouchEvent &ev) {
     int maxScroll = (_contentHeight > kViewportH) ? (_contentHeight - kViewportH) : 0;
     if (maxScroll > 0 && ev.y >= 440) {
         if (hitRect(ev.x, ev.y, 18, 442, 120, 48)) {
-            _scrollY -= 160;
+            _scrollY -= 220;
             if (_scrollY < 0) _scrollY = 0;
             _dirty = true;
             return false;
         }
         if (hitRect(ev.x, ev.y, 272, 442, 120, 48)) {
-            _scrollY += 160;
+            _scrollY += 220;
+            if (_scrollY > maxScroll) _scrollY = maxScroll;
+            _dirty = true;
+            return false;
+        }
+        // Tap center of scroll bar → page down
+        if (hitRect(ev.x, ev.y, 150, 442, 110, 48)) {
+            _scrollY += 220;
             if (_scrollY > maxScroll) _scrollY = maxScroll;
             _dirty = true;
             return false;
@@ -1104,11 +1263,21 @@ void CgbHtmlControl::render(Canvas &c, const ColorTheme &theme) {
         c.fillChamferRect(18, 444, 120, 44, 6, dark);
         c.drawChamferRect(18, 444, 120, 44, 6, 1, (_scrollY > 0) ? pri : dim);
         c.drawTextCentered(78, 459, "UP", 2, (_scrollY > 0) ? pri : dim, 1);
-        c.fillChamferRect(272, 444, 120, 44, 6, dark);
-        c.drawChamferRect(272, 444, 120, 44, 6, 1, (_scrollY < maxScroll) ? pri : dim);
-        c.drawTextCentered(332, 459, "DOWN", 2, (_scrollY < maxScroll) ? pri : dim, 1);
+
+        // Visible page position + total widget count (e.g. 2/7)
+        int page = (_scrollY / 180) + 1;
+        int pages = (maxScroll / 180) + 1;
+        char posBuf[20];
+        snprintf(posBuf, sizeof(posBuf), "%d/%d  %dw", page, pages, _widgetCount);
+        c.drawTextCentered(205, 459, posBuf, 2, mid, 1);
+
+        c.fillChamferRect(272, 444, 120, 44, 6, (_scrollY < maxScroll) ? pri : dark);
+        c.drawChamferRect(272, 444, 120, 44, 6, 1, pri);
+        c.drawTextCentered(332, 459, "DOWN", 2, (_scrollY < maxScroll) ? 0x0000 : dim, 1);
     } else {
-        c.drawTextCentered(205, 458, "CGB HTML CTRL", 2, dim, 1);
+        char foot[28];
+        snprintf(foot, sizeof(foot), "HTML %d CTRL", _widgetCount);
+        c.drawTextCentered(205, 458, foot, 2, dim, 1);
     }
 
     if (_toastUntilMs != 0 && _toast[0]) {
@@ -1305,14 +1474,18 @@ bool CgbHtmlControl::runParseSelfTest() {
         "<input type=\"range\" data-id=\"3\" data-label=\"BRT\" min=\"0\" max=\"100\" step=\"5\" value=\"40\" "
         "data-action=\"/api/bri\">"
         "<button data-id=\"4\" data-action=\"/api/ping\" class=\"accent\">PING</button>"
+        "<input type=\"button\" data-id=\"5\" value=\"EXTRA1\" data-action=\"/api/e1\">"
+        "<input type=\"submit\" data-id=\"6\" value=\"EXTRA2\">"
+        "<a class=\"btn\" href=\"/api/e3\">EXTRA3</a>"
+        "<button data-id=\"8\" data-action=\"/api/e4\"><span>NEST</span></button>"
         "</form></body></html>";
 
     CgbHtmlControl ctrl;
     bool ok = ctrl.loadHtml(kFixture, strlen(kFixture), "192.168.4.1");
-    Serial.printf("[TEST] loadHtml: %s widgets=%d title='%s'\n",
-                  ok ? "OK" : "FAIL", ctrl.widgetCount(), ctrl.pageTitle());
+    Serial.printf("[TEST] loadHtml: %s widgets=%d title='%s' scrollH=%d\n",
+                  ok ? "OK" : "FAIL", ctrl.widgetCount(), ctrl.pageTitle(), ctrl.contentHeight());
     bool typesOk = false;
-    if (ok && ctrl.widgetCount() >= 4) {
+    if (ok && ctrl.widgetCount() >= 8) {
         typesOk =
             ctrl.widgetAt(0).type == WidgetType::TOGGLE &&
             (ctrl.widgetAt(0).flags & F_CIRCLE) != 0 &&
@@ -1320,10 +1493,18 @@ bool CgbHtmlControl::runParseSelfTest() {
             ctrl.widgetAt(1).type == WidgetType::VALUE &&
             ctrl.widgetAt(2).type == WidgetType::SLIDER &&
             ctrl.widgetAt(2).value == 40 &&
-            ctrl.widgetAt(3).type == WidgetType::BUTTON;
+            ctrl.widgetAt(3).type == WidgetType::BUTTON &&
+            ctrl.widgetAt(4).type == WidgetType::BUTTON && // input type=button
+            ctrl.widgetAt(5).type == WidgetType::BUTTON && // input type=submit
+            ctrl.widgetAt(6).type == WidgetType::BUTTON && // <a class=btn>
+            ctrl.widgetAt(7).type == WidgetType::BUTTON &&
+            strcmp(ctrl.widgetAt(7).label, "NEST") == 0;   // nested span stripped
     }
-    Serial.printf("[TEST] widget map toggle/value/slider/button: %s\n", typesOk ? "OK" : "FAIL");
-    bool overall = ok && typesOk;
+    bool scrollOk = ok && (ctrl.contentHeight() > kViewportH);
+    Serial.printf("[TEST] widget map (+input/button/a/nested): %s\n", typesOk ? "OK" : "FAIL");
+    Serial.printf("[TEST] scroll needed for full page: %s (contentH=%d)\n",
+                  scrollOk ? "OK" : "FAIL", ctrl.contentHeight());
+    bool overall = ok && typesOk && scrollOk;
     Serial.printf("[TEST] OVERALL: %s\n", overall ? "PASS" : "FAIL");
     Serial.println("=== CGB HTML CONTROL PARSE SELF-TEST DONE ===");
     return overall;

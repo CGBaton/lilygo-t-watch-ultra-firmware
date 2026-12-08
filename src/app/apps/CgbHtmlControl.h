@@ -11,8 +11,8 @@
 // Not a full browser: parses a tiny dialect and maps to EspApp-like widgets.
 class CgbHtmlControl {
 public:
-    static constexpr int MAX_WIDGETS = 16;
-    static constexpr size_t MAX_HTML  = 12288;
+    static constexpr int MAX_WIDGETS = 24;
+    static constexpr size_t MAX_HTML  = 16384;
 
     // Names avoid Arduino pin-mode macros (INPUT/OUTPUT) and gpio conflicts.
     enum class WidgetType : uint8_t {
@@ -61,6 +61,8 @@ public:
     const char *lastError() const { return _lastError; }
     int lastHttpCode() const { return _lastHttpCode; }
     const char *host() const { return _host; }
+    int skippedTags() const { return _skippedTags; }
+    int contentHeight() const { return _contentHeight; }
 
     bool update();
     bool handleTouch(const TouchEvent &ev);
@@ -83,6 +85,9 @@ private:
                    const char *action, const char *method,
                    int16_t minV, int16_t maxV, int16_t step, int16_t value,
                    const char *text, uint8_t flags, uint16_t color565);
+    void densityPackButtons();
+    void logParsedWidgets() const;
+    static void stripTagsToText(const char *src, char *dst, size_t dstCap);
 
     static bool looksLikeCgbControl(const char *html, size_t len, bool looseDetect);
     static uint16_t parseHexColor(const char *s);
@@ -113,10 +118,14 @@ private:
     uint8_t  _kbPage = 0;
     char     _draft[48] = {};
     size_t   _draftLen = 0;
+    int16_t  _dragScrollLastY = -1;
 
     char     _toast[40] = {};
     uint32_t _toastUntilMs = 0;
 
     char     _lastError[32] = {};
     int      _lastHttpCode  = 0;
+    int      _skippedTags   = 0;
+    int      _htmlBytes     = 0;
+    bool     _hitWidgetCap  = false;
 };
