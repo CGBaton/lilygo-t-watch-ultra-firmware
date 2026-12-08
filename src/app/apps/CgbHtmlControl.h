@@ -87,6 +87,8 @@ private:
                    const char *text, uint8_t flags, uint16_t color565);
     void densityPackButtons();
     void logParsedWidgets() const;
+    int  widgetAtPoint(int px, int py) const;
+    void fireWidget(Widget &w);
     static void stripTagsToText(const char *src, char *dst, size_t dstCap);
 
     static bool looksLikeCgbControl(const char *html, size_t len, bool looseDetect);
@@ -113,6 +115,8 @@ private:
 
     int8_t   _dragSliderIdx = -1;
     int8_t   _heldBtnIdx = -1;
+    int8_t   _pressIdx = -1;         // widget under finger-down
+    bool     _pressConsumed = false; // scroll/slider took the gesture
     uint32_t _lastSliderTxMs = 0;
     int8_t   _inputIdx = -1;
     uint8_t  _kbPage = 0;

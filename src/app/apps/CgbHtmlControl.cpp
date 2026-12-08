@@ -26,15 +26,15 @@ static const char *cgbStrCaseStr(const char *hay, const char *needle) {
     return nullptr;
 }
 
-static constexpr int kContentX    = 18;
-static constexpr int kContentW    = 374;
-static constexpr int kHalfW       = 182;
+static constexpr int kContentX    = 14;
+static constexpr int kContentW    = 382;
+static constexpr int kHalfW       = 186;
 static constexpr int kHalfGap     = 10;
-static constexpr int kRowGap      = 10;
-static constexpr int kViewportTop = 78;
-static constexpr int kViewportBot = 434;
+static constexpr int kRowGap      = 6;
+static constexpr int kViewportTop = 74;
+static constexpr int kViewportBot = 438;
 static constexpr int kViewportH   = kViewportBot - kViewportTop;
-static constexpr uint32_t kSliderThrottleMs = 90;
+static constexpr uint32_t kSliderThrottleMs = 80;
 
 static bool hitRect(int px, int py, int x, int y, int w, int h) {
     return px >= x && px < (x + w) && py >= y && py < (y + h);
@@ -305,6 +305,8 @@ void CgbHtmlControl::reset() {
     _scrollY = 0;
     _dragSliderIdx = -1;
     _heldBtnIdx = -1;
+    _pressIdx = -1;
+    _pressConsumed = false;
     _inputIdx = -1;
     _draft[0] = '\0';
     _draftLen = 0;
@@ -512,7 +514,8 @@ bool CgbHtmlControl::parseHtml(const char *html, size_t len) {
                 innerText(p, "a", label, sizeof(label));
                 if (!action[0] && href[0] && href[0] != '#') copyTrunc(action, sizeof(action), href);
                 WidgetType wt = classHas(cls, "toggle") ? WidgetType::TOGGLE : WidgetType::BUTTON;
-                addWidget(wt, id, label[0] ? label : "LINK", action, "GET",
+                // SoftAP handlers are usually POST — default POST even for <a>
+                addWidget(wt, id, label[0] ? label : "LINK", action, "POST",
                           0, 1, 1, 0, "", flags, color565);
             } else {
                 ++_skippedTags;
@@ -608,9 +611,9 @@ bool CgbHtmlControl::parseHtml(const char *html, size_t len) {
 }
 
 void CgbHtmlControl::rebuildLayout() {
-    // Compact circle height when many widgets so more fit before scrolling
-    const int circleFull = (_widgetCount >= 6) ? 120 : ((_widgetCount >= 4) ? 148 : 188);
-    const int circleHalf = (_widgetCount >= 6) ? 100 : ((_widgetCount >= 4) ? 120 : 156);
+    // Dense layout: pack more controls into first viewport (364px)
+    const int circleFull = (_widgetCount >= 6) ? 88 : ((_widgetCount >= 4) ? 100 : ((_widgetCount >= 3) ? 112 : 128));
+    const int circleHalf = (_widgetCount >= 6) ? 84 : ((_widgetCount >= 4) ? 92  : ((_widgetCount >= 3) ? 100 : 112));
 
     auto heightOf = [&](const Widget &item, bool paired) -> int {
         if ((item.type == WidgetType::BUTTON || item.type == WidgetType::TOGGLE) &&
@@ -618,10 +621,10 @@ void CgbHtmlControl::rebuildLayout() {
             return paired ? circleHalf : circleFull;
         }
         switch (item.type) {
-            case WidgetType::SLIDER: return 84;
-            case WidgetType::VALUE:  return 66;
-            case WidgetType::TEXTIN:  return 66;
-            default: return 62;
+            case WidgetType::SLIDER: return 70;
+            case WidgetType::VALUE:  return 48;
+            case WidgetType::TEXTIN: return 48;
+            default: return 46; // plain buttons
         }
     };
 
@@ -863,9 +866,11 @@ bool CgbHtmlControl::applyResponseBody(const char *body, size_t len) {
 }
 
 bool CgbHtmlControl::postWidget(Widget &w, bool refreshAfter) {
+    (void)refreshAfter;
     if (WiFi.status() != WL_CONNECTED) {
         copyTrunc(_toast, sizeof(_toast), "WI-FI LOST");
         _toastUntilMs = millis() + 1800;
+        Serial.println("[HTML] postWidget: WI-FI LOST");
         return false;
     }
 
@@ -879,7 +884,7 @@ bool CgbHtmlControl::postWidget(Widget &w, bool refreshAfter) {
         snprintf(url, sizeof(url), "http://%s/%s", _host, path);
     }
 
-    // Append query for GET if needed
+    // SoftAP DIY pages almost always expect POST; only honor explicit GET
     bool isGet = ieq(w.method, "GET");
     char body[96] = {};
     if (w.type == WidgetType::TOGGLE || w.type == WidgetType::SLIDER) {
@@ -890,8 +895,10 @@ bool CgbHtmlControl::postWidget(Widget &w, bool refreshAfter) {
         snprintf(body, sizeof(body), "id=%u&value=1", w.id);
     }
 
+    WiFiClient client;
     HTTPClient http;
-    http.setTimeout(2500);
+    http.setTimeout(3000);
+    http.setReuse(false);
 
     String fullUrl = url;
     if (isGet) {
@@ -899,33 +906,51 @@ bool CgbHtmlControl::postWidget(Widget &w, bool refreshAfter) {
         else fullUrl += "?";
         fullUrl += body;
     }
-    if (!http.begin(fullUrl)) return false;
+
+    Serial.printf("[HTML] EVT %s %s body='%s'\n",
+                  isGet ? "GET" : "POST", fullUrl.c_str(), isGet ? "" : body);
+
+    if (!http.begin(client, fullUrl)) {
+        copyTrunc(_toast, sizeof(_toast), "HTTP BEGIN");
+        _toastUntilMs = millis() + 1500;
+        _dirty = true;
+        return false;
+    }
 
     int code = -1;
     if (isGet) {
         code = http.GET();
     } else {
         http.addHeader("Content-Type", "application/x-www-form-urlencoded");
+        http.addHeader("Connection", "close");
         code = http.POST(body);
     }
+    _lastHttpCode = code;
 
     bool ok = (code >= 200 && code < 300);
     if (ok) {
         String resp = http.getString();
+        http.end();
         if (resp.length() > 0) {
             applyResponseBody(resp.c_str(), resp.length());
-        } else if (refreshAfter) {
-            // optional soft refresh
         }
         copyTrunc(_toast, sizeof(_toast), "OK");
-        _toastUntilMs = millis() + 700;
+        _toastUntilMs = millis() + 600;
+        Serial.printf("[HTML] EVT OK http=%d resp=%uB\n", code, static_cast<unsigned>(resp.length()));
     } else {
+        http.end();
+        // If GET failed on SoftAP, retry once as POST (common DIY mismatch)
+        if (isGet) {
+            Serial.println("[HTML] GET failed → retry POST");
+            copyTrunc(w.method, sizeof(w.method), "POST");
+            return postWidget(w, false);
+        }
         char msg[24];
         snprintf(msg, sizeof(msg), "HTTP %d", code);
         copyTrunc(_toast, sizeof(_toast), msg);
-        _toastUntilMs = millis() + 1500;
+        _toastUntilMs = millis() + 1600;
+        Serial.printf("[HTML] EVT FAIL http=%d\n", code);
     }
-    http.end();
     _dirty = true;
     return ok;
 }
@@ -970,6 +995,52 @@ void CgbHtmlControl::applySliderFromX(Widget &w, int touchX, bool forceSend) {
     }
 }
 
+int CgbHtmlControl::widgetAtPoint(int px, int py) const {
+    if (py < kViewportTop || py >= kViewportBot) return -1;
+    for (int i = 0; i < _widgetCount; ++i) {
+        const Widget &w = _widgets[i];
+        int sy = kViewportTop + w.y - _scrollY;
+        if (sy + w.h <= kViewportTop || sy >= kViewportBot) continue;
+        bool circle = (w.flags & F_CIRCLE) != 0 &&
+                      (w.type == WidgetType::BUTTON || w.type == WidgetType::TOGGLE);
+        bool hit = circle ? hitCircle(px, py, w.x, sy, w.w, w.h)
+                          : hitRect(px, py, w.x, sy, w.w, w.h);
+        if (hit) return i;
+    }
+    return -1;
+}
+
+void CgbHtmlControl::fireWidget(Widget &w) {
+    switch (w.type) {
+        case WidgetType::BUTTON:
+            Serial.printf("[HTML] fire BUTTON id=%u '%s'\n", w.id, w.label);
+            postWidget(w, true);
+            break;
+        case WidgetType::TOGGLE:
+            w.value = (w.value == 0) ? 1 : 0;
+            Serial.printf("[HTML] fire TOGGLE id=%u -> %d\n", w.id, static_cast<int>(w.value));
+            postWidget(w, true);
+            _dirty = true;
+            break;
+        case WidgetType::SLIDER:
+            postWidget(w, false);
+            break;
+        case WidgetType::TEXTIN:
+            _inputIdx = -1;
+            for (int i = 0; i < _widgetCount; ++i) {
+                if (&_widgets[i] == &w) { _inputIdx = static_cast<int8_t>(i); break; }
+            }
+            copyTrunc(_draft, sizeof(_draft), w.text);
+            _draftLen = strlen(_draft);
+            _kbPage = 0;
+            _kbOpen = true;
+            _dirty = true;
+            break;
+        default:
+            break;
+    }
+}
+
 bool CgbHtmlControl::handleTouch(const TouchEvent &ev) {
     if (!_active) return false;
     if (_kbOpen) return handleKeyboardTouch(ev);
@@ -977,9 +1048,8 @@ bool CgbHtmlControl::handleTouch(const TouchEvent &ev) {
 }
 
 bool CgbHtmlControl::handleKeyboardTouch(const TouchEvent &ev) {
-    if (ev.type == GestureType::SWIPE_RIGHT) {
-        _kbOpen = false;
-        _dirty = true;
+    // No swipe-right exit while typing either — use BACK
+    if (ev.type == GestureType::SWIPE_LEFT || ev.type == GestureType::SWIPE_RIGHT) {
         return false;
     }
     if (ev.type != GestureType::TAP) return false;
@@ -1049,77 +1119,112 @@ bool CgbHtmlControl::handleKeyboardTouch(const TouchEvent &ev) {
 }
 
 bool CgbHtmlControl::handleControlTouch(const TouchEvent &ev) {
+    // --- DRAG (HW emits DRAG on finger-down and moves) ---
     if (ev.type == GestureType::DRAG) {
+        // Capture press target on first sample of this gesture
+        if (_pressIdx < 0 && _dragSliderIdx < 0) {
+            _pressIdx = static_cast<int8_t>(widgetAtPoint(ev.startX, ev.startY));
+            _pressConsumed = false;
+            _dragScrollLastY = -1;
+        }
+
+        // Locked slider drag: horizontal motion always adjusts value, never exits
         if (_dragSliderIdx >= 0 && _dragSliderIdx < _widgetCount) {
             applySliderFromX(_widgets[_dragSliderIdx], ev.x, false);
+            _pressConsumed = true;
             return false;
         }
-        if (ev.y >= kViewportTop && ev.y < kViewportBot) {
-            for (int i = 0; i < _widgetCount; ++i) {
-                Widget &w = _widgets[i];
-                int sy = kViewportTop + w.y - _scrollY;
-                if (w.type == WidgetType::SLIDER &&
-                    hitRect(ev.startX, ev.startY, w.x + 54, sy + 32, w.w - 108, w.h - 32)) {
-                    _dragSliderIdx = static_cast<int8_t>(i);
-                    _dragScrollLastY = -1;
-                    applySliderFromX(w, ev.x, false);
-                    return false;
-                }
-            }
-            // Vertical drag scroll for long pages (finger moved mostly vertically)
-            int maxScroll = (_contentHeight > kViewportH) ? (_contentHeight - kViewportH) : 0;
-            if (maxScroll > 0) {
-                int dyFinger = ev.y - ((_dragScrollLastY >= 0) ? _dragScrollLastY : ev.startY);
-                if (_dragScrollLastY < 0) {
-                    int totalDy = ev.y - ev.startY;
-                    int totalDx = ev.x - ev.startX;
-                    if (abs(totalDy) < 12 || abs(totalDy) < abs(totalDx)) {
-                        return false;
-                    }
-                }
-                _scrollY -= dyFinger; // drag content with finger
-                if (_scrollY < 0) _scrollY = 0;
-                if (_scrollY > maxScroll) _scrollY = maxScroll;
-                _dragScrollLastY = ev.y;
-                _dirty = true;
+
+        const int dx = ev.x - ev.startX;
+        const int dy = ev.y - ev.startY;
+
+        // Start slider capture: press on slider OR horizontal-dominant move over slider
+        if (_pressIdx >= 0 && _pressIdx < _widgetCount &&
+            _widgets[_pressIdx].type == WidgetType::SLIDER) {
+            // Any meaningful move on a slider locks to slider (incl. horizontal swipe)
+            if (abs(dx) >= 8 || abs(dy) >= 8) {
+                _dragSliderIdx = _pressIdx;
+                _pressConsumed = true;
+                applySliderFromX(_widgets[_dragSliderIdx], ev.x, false);
+                return false;
             }
         }
+
+        // Vertical-only scroll (must dominate horizontal so slider/swipes don't steal)
+        int maxScroll = (_contentHeight > kViewportH) ? (_contentHeight - kViewportH) : 0;
+        if (maxScroll > 0 && abs(dy) >= 18 && abs(dy) > (abs(dx) * 3) / 2) {
+            int prevY = (_dragScrollLastY >= 0) ? _dragScrollLastY : ev.startY;
+            int dyFinger = ev.y - prevY;
+            _scrollY -= dyFinger;
+            if (_scrollY < 0) _scrollY = 0;
+            if (_scrollY > maxScroll) _scrollY = maxScroll;
+            _dragScrollLastY = ev.y;
+            _pressConsumed = true; // don't fire button after scroll
+            _dirty = true;
+            return false;
+        }
+
         return false;
     }
 
-    if (ev.type == GestureType::RELEASE) {
+    // --- Horizontal swipe: NEVER exit HTML CTRL (slider conflict) ---
+    if (ev.type == GestureType::SWIPE_LEFT || ev.type == GestureType::SWIPE_RIGHT) {
         if (_dragSliderIdx >= 0 && _dragSliderIdx < _widgetCount) {
             applySliderFromX(_widgets[_dragSliderIdx], ev.x, true);
-            _dragSliderIdx = -1;
+        } else if (_pressIdx >= 0 && _pressIdx < _widgetCount &&
+                   _widgets[_pressIdx].type == WidgetType::SLIDER) {
+            applySliderFromX(_widgets[_pressIdx], ev.x, true);
         }
-        _heldBtnIdx = -1;
+        _dragSliderIdx = -1;
+        _pressIdx = -1;
+        _pressConsumed = false;
         _dragScrollLastY = -1;
-        return false;
+        return false; // stay in HTML CTRL — exit only via ESC
     }
 
     if (ev.type == GestureType::SWIPE_UP || ev.type == GestureType::SWIPE_DOWN) {
         int maxScroll = (_contentHeight > kViewportH) ? (_contentHeight - kViewportH) : 0;
         if (maxScroll > 0) {
             if (ev.type == GestureType::SWIPE_UP) {
-                _scrollY += 220;
+                _scrollY += 200;
                 if (_scrollY > maxScroll) _scrollY = maxScroll;
             } else {
-                _scrollY -= 220;
+                _scrollY -= 200;
                 if (_scrollY < 0) _scrollY = 0;
             }
             _dirty = true;
         }
+        _dragSliderIdx = -1;
+        _pressIdx = -1;
+        _pressConsumed = false;
+        _dragScrollLastY = -1;
         return false;
     }
 
-    if (ev.type == GestureType::SWIPE_RIGHT) {
-        close();
-        return true; // leave control > wifi main
+    if (ev.type == GestureType::RELEASE) {
+        if (_dragSliderIdx >= 0 && _dragSliderIdx < _widgetCount) {
+            applySliderFromX(_widgets[_dragSliderIdx], ev.x, true);
+        } else if (!_pressConsumed && _pressIdx >= 0 && _pressIdx < _widgetCount) {
+            // Finger-down was DRAG; release without much move → treat as tap
+            Widget &w = _widgets[_pressIdx];
+            if (w.type == WidgetType::BUTTON || w.type == WidgetType::TOGGLE ||
+                w.type == WidgetType::TEXTIN) {
+                fireWidget(w);
+            } else if (w.type == WidgetType::SLIDER) {
+                applySliderFromX(w, ev.x, true);
+            }
+        }
+        _dragSliderIdx = -1;
+        _heldBtnIdx = -1;
+        _pressIdx = -1;
+        _pressConsumed = false;
+        _dragScrollLastY = -1;
+        return false;
     }
 
     if (ev.type != GestureType::TAP) return false;
 
-    // ESC
+    // ESC — only way to leave HTML CTRL (besides RELOAD staying in-app)
     if (hitRect(ev.x, ev.y, 10, 10, 90, 56)) {
         close();
         return true;
@@ -1127,85 +1232,58 @@ bool CgbHtmlControl::handleControlTouch(const TouchEvent &ev) {
 
     // REFRESH
     if (hitRect(ev.x, ev.y, 304, 10, 98, 56)) {
-        fetchFromSoftAp(_host);
+        fetchFromSoftAp(_host, true);
         _dirty = true;
+        _pressIdx = -1;
         return false;
     }
 
     int maxScroll = (_contentHeight > kViewportH) ? (_contentHeight - kViewportH) : 0;
     if (maxScroll > 0 && ev.y >= 440) {
         if (hitRect(ev.x, ev.y, 18, 442, 120, 48)) {
-            _scrollY -= 220;
+            _scrollY -= 200;
             if (_scrollY < 0) _scrollY = 0;
             _dirty = true;
             return false;
         }
-        if (hitRect(ev.x, ev.y, 272, 442, 120, 48)) {
-            _scrollY += 220;
-            if (_scrollY > maxScroll) _scrollY = maxScroll;
-            _dirty = true;
-            return false;
-        }
-        // Tap center of scroll bar → page down
-        if (hitRect(ev.x, ev.y, 150, 442, 110, 48)) {
-            _scrollY += 220;
+        if (hitRect(ev.x, ev.y, 272, 442, 120, 48) || hitRect(ev.x, ev.y, 150, 442, 110, 48)) {
+            _scrollY += 200;
             if (_scrollY > maxScroll) _scrollY = maxScroll;
             _dirty = true;
             return false;
         }
     }
 
-    if (ev.y >= kViewportTop && ev.y < kViewportBot) {
-        for (int i = 0; i < _widgetCount; ++i) {
-            Widget &w = _widgets[i];
+    // Prefer finger-down target (set on first DRAG) so slight drift still fires
+    int idx = (_pressIdx >= 0) ? static_cast<int>(_pressIdx) : widgetAtPoint(ev.x, ev.y);
+    if (idx < 0) idx = widgetAtPoint(ev.x, ev.y);
+    if (idx >= 0 && !_pressConsumed) {
+        Widget &w = _widgets[idx];
+        if (w.type == WidgetType::SLIDER) {
             int sy = kViewportTop + w.y - _scrollY;
-            if (sy + w.h <= kViewportTop || sy >= kViewportBot) continue;
-            bool circle = (w.flags & F_CIRCLE) != 0 &&
-                          (w.type == WidgetType::BUTTON || w.type == WidgetType::TOGGLE);
-            bool hit = circle ? hitCircle(ev.x, ev.y, w.x, sy, w.w, w.h)
-                              : hitRect(ev.x, ev.y, w.x, sy, w.w, w.h);
-            if (!hit) continue;
-
-            switch (w.type) {
-                case WidgetType::BUTTON:
-                    postWidget(w, true);
-                    return false;
-                case WidgetType::TOGGLE:
-                    w.value = (w.value == 0) ? 1 : 0;
-                    postWidget(w, true);
-                    _dirty = true;
-                    return false;
-                case WidgetType::SLIDER: {
-                    int16_t step = (w.step > 0) ? w.step : 1;
-                    if (hitRect(ev.x, ev.y, w.x, sy + 32, 52, w.h - 32)) {
-                        int32_t nv = static_cast<int32_t>(w.value) - step;
-                        if (nv < w.minVal) nv = w.minVal;
-                        w.value = static_cast<int16_t>(nv);
-                        postWidget(w, false);
-                    } else if (hitRect(ev.x, ev.y, w.x + w.w - 52, sy + 32, 52, w.h - 32)) {
-                        int32_t nv = static_cast<int32_t>(w.value) + step;
-                        if (nv > w.maxVal) nv = w.maxVal;
-                        w.value = static_cast<int16_t>(nv);
-                        postWidget(w, false);
-                    } else {
-                        applySliderFromX(w, ev.x, true);
-                    }
-                    _dirty = true;
-                    return false;
-                }
-                case WidgetType::TEXTIN:
-                    _inputIdx = static_cast<int8_t>(i);
-                    copyTrunc(_draft, sizeof(_draft), w.text);
-                    _draftLen = strlen(_draft);
-                    _kbPage = 0;
-                    _kbOpen = true;
-                    _dirty = true;
-                    return false;
-                default:
-                    return false;
+            int16_t step = (w.step > 0) ? w.step : 1;
+            if (hitRect(ev.x, ev.y, w.x, sy + 28, 52, w.h - 28)) {
+                int32_t nv = static_cast<int32_t>(w.value) - step;
+                if (nv < w.minVal) nv = w.minVal;
+                w.value = static_cast<int16_t>(nv);
+                postWidget(w, false);
+            } else if (hitRect(ev.x, ev.y, w.x + w.w - 52, sy + 28, 52, w.h - 28)) {
+                int32_t nv = static_cast<int32_t>(w.value) + step;
+                if (nv > w.maxVal) nv = w.maxVal;
+                w.value = static_cast<int16_t>(nv);
+                postWidget(w, false);
+            } else {
+                applySliderFromX(w, ev.x, true);
             }
+            _dirty = true;
+        } else {
+            fireWidget(w);
         }
     }
+    _dragSliderIdx = -1;
+    _pressIdx = -1;
+    _pressConsumed = false;
+    _dragScrollLastY = -1;
     return false;
 }
 

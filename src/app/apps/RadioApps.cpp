@@ -442,7 +442,7 @@ bool WifiApp::update(HardwareManager &hw, ThemeManager &themes) {
 
 bool WifiApp::handleTouch(const TouchEvent &ev, HardwareManager &hw, ThemeManager &themes) {
     if (_html.active()) {
-        // HTML control consumes gestures; ESC/swipe-back returns to WI-FI list (stay connected)
+        // HTML CTRL consumes gestures; leave only via ESC (no swipe-right exit — conflicts with sliders)
         if (_html.handleTouch(ev)) {
             snprintf(_statusMsg, sizeof(_statusMsg), "HTML CLOSED");
         }
