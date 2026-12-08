@@ -41,7 +41,7 @@ static const WatchUI::LauncherItem kLauncherItems[9] = {
     {"RADIO",    WatchUI::IconId::RF_SPECTRUM,   WatchUI::Screen::APP_RFSCAN},
     {"NOTES",    WatchUI::IconId::NOTES_DOC,     WatchUI::Screen::APP_NOTES},
     {"ESP",      WatchUI::IconId::ESP_CHIP,      WatchUI::Screen::APP_ESP},
-    {"TORCH",    WatchUI::IconId::TORCH_BEAM,    WatchUI::Screen::APP_TORCH},
+    {"AI",       WatchUI::IconId::AI_SPARK,      WatchUI::Screen::APP_AI},
 };
 static constexpr int kLauncherItemCount =
     static_cast<int>(sizeof(kLauncherItems) / sizeof(kLauncherItems[0]));
@@ -62,7 +62,7 @@ static const char *screenName(WatchUI::Screen s) {
         case WatchUI::Screen::APP_RFSCAN:    return "RADIO";
         case WatchUI::Screen::APP_NOTES:     return "NOTES";
         case WatchUI::Screen::APP_ESP:       return "ESP";
-        case WatchUI::Screen::APP_TORCH:     return "TORCH";
+        case WatchUI::Screen::APP_AI:        return "AI";
     }
     return "UNKNOWN";
 }
@@ -95,8 +95,8 @@ bool WatchUI::isSettingsSubScreen(Screen s) const {
 void WatchUI::switchScreen(Screen next) {
     if (_screen != next) {
         // Clean exit hooks
-        if (_screen == Screen::APP_TORCH) {
-            _torchApp.onExit(_hw, _themes);
+        if (_screen == Screen::APP_AI) {
+            _aiApp.onExit();
         } else if (_screen == Screen::APP_NOTES) {
             _notesApp.onExit(_hw);
         } else if (_screen == Screen::APP_CHAT) {
@@ -125,8 +125,8 @@ void WatchUI::switchScreen(Screen next) {
             _rfScanApp.onEnter(_hw);
         } else if (next == Screen::APP_NOTES) {
             _notesApp.onEnter(_hw);
-        } else if (next == Screen::APP_TORCH) {
-            _torchApp.onEnter(_hw, _themes);
+        } else if (next == Screen::APP_AI) {
+            _aiApp.onEnter();
         }
 
         _hw.consumeTouchUntilRelease(200);
@@ -172,6 +172,9 @@ void WatchUI::update() {
             _dirty = true;
         }
     }
+    if (_screen == Screen::APP_AI && _aiApp.update()) {
+        _dirty = true;
+    }
 
     // Handle physical BOOT button (GPIO0) or PMU Power Key short press
     if (_hw.consumeWakeOrBackButton()) {
@@ -209,11 +212,10 @@ void WatchUI::update() {
         handleTouch(ev);
     }
 
-    // Auto-sleep timeout (skip auto-sleep while TORCH or NOTES Wi-Fi AP is active)
+    // Auto-sleep timeout (skip while NOTES portal or ESP remote torch active)
     if (!_hw.isScreenAsleep()) {
         uint16_t timeoutSec = _themes.sleepTimeoutSec();
-        bool keepAwake = (_screen == Screen::APP_TORCH) ||
-                         (_screen == Screen::APP_NOTES && _notesApp.isPortalRunning()) ||
+        bool keepAwake = (_screen == Screen::APP_NOTES && _notesApp.isPortalRunning()) ||
                          (_screen == Screen::APP_ESP && _espApp.isTorchActive());
         if (timeoutSec > 0 && !keepAwake && !hadTouchEvent && !_hw.isTouching() && !_dirty) {
             const uint32_t checkNow = millis();
@@ -292,8 +294,8 @@ void WatchUI::handleTouch(const TouchEvent &ev) {
             if (_espApp.handleTouch(ev, _hw, _themes)) switchScreen(Screen::APPS_GRID);
             else _dirty = true;
             break;
-        case Screen::APP_TORCH:
-            if (_torchApp.handleTouch(ev, _hw, _themes)) switchScreen(Screen::APPS_GRID);
+        case Screen::APP_AI:
+            if (_aiApp.handleTouch(ev)) switchScreen(Screen::APPS_GRID);
             else _dirty = true;
             break;
     }
@@ -603,11 +605,6 @@ void WatchUI::render() {
     DisplayCO5300 &disp = _hw.display();
     Canvas c(disp.frameBuffer(), disp.width(), disp.height());
 
-    if (_screen == Screen::APP_TORCH) {
-        _torchApp.render(c);
-        disp.present(true);
-        return;
-    }
     if (_screen == Screen::APP_ESP && _espApp.isTorchActive()) {
         _espApp.render(c, _themes.current());
         disp.present(true);
@@ -661,7 +658,8 @@ void WatchUI::render() {
         case Screen::APP_ESP:
             _espApp.render(c, theme);
             break;
-        case Screen::APP_TORCH:
+        case Screen::APP_AI:
+            _aiApp.render(c, theme);
             break;
     }
 
@@ -852,13 +850,13 @@ void WatchUI::drawLauncherIcon(Canvas &c, IconId icon, int cx, int cy, int r, ui
             c.drawChevron(cx, cy - 22, 15, 6, -1, 2, fg);
             break;
         }
-        case IconId::TORCH_BEAM: {
-            // Geometric flashlight body + crisp light beam rays
-            c.fillChamferRect(cx - 7, cy - 2, 14, 22, 3, fg);
-            c.fillChamferRect(cx - 12, cy - 10, 24, 10, 3, fg);
-            c.fillRect(cx - 2, cy - 24, 4, 9, fg);
-            c.drawThickLine(cx - 15, cy - 22, cx - 10, cy - 14, 3, fg);
-            c.drawThickLine(cx + 15, cy - 22, cx + 10, cy - 14, 3, fg);
+        case IconId::AI_SPARK: {
+            // Compact 4-point spark (Google AI tile)
+            c.fillRect(cx - 2, cy - 18, 4, 36, fg);
+            c.fillRect(cx - 18, cy - 2, 36, 4, fg);
+            c.drawThickLine(cx - 12, cy - 12, cx + 12, cy + 12, 3, fg);
+            c.drawThickLine(cx + 12, cy - 12, cx - 12, cy + 12, 3, fg);
+            c.fillRect(cx - 4, cy - 4, 8, 8, fg);
             break;
         }
     }

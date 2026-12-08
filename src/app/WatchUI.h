@@ -9,6 +9,7 @@
 #include "apps/NotesApp.h"
 #include "apps/ChatApp.h"
 #include "apps/EspApp.h"
+#include "apps/AiApp.h"
 
 class WatchUI {
 public:
@@ -27,7 +28,7 @@ public:
         APP_RFSCAN,
         APP_NOTES,
         APP_ESP,
-        APP_TORCH
+        APP_AI
     };
 
     enum class IconId : uint8_t {
@@ -39,7 +40,7 @@ public:
         RF_SPECTRUM,
         NOTES_DOC,
         ESP_CHIP,
-        TORCH_BEAM
+        AI_SPARK
     };
 
     struct LauncherItem {
@@ -57,6 +58,7 @@ public:
     ChatApp  &chatApp()  { return _chatApp; }
     EspApp   &espApp()   { return _espApp; }
     WifiApp  &wifiApp()  { return _wifiApp; }
+    AiApp    &aiApp()    { return _aiApp; }
 
 private:
     struct Rect {
@@ -105,7 +107,7 @@ private:
     RfScanApp    _rfScanApp;
     NotesApp     _notesApp;
     EspApp       _espApp;
-    TorchApp     _torchApp;
+    AiApp        _aiApp;
 
     Screen _screen             = Screen::WATCHFACE;
     bool _dirty                = true;
