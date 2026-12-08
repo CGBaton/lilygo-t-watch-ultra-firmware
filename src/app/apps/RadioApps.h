@@ -36,11 +36,16 @@ private:
         int32_t rssi;
         int32_t channel;
         bool encrypted;
+        uint8_t bssid[6];
+        bool hasBssid;
     };
 
     void setEnabled(bool on);
     void startScan();
-    void startConnect(const char *ssid, const char *pass);
+    void startConnect(const char *ssid, const char *pass,
+                      int32_t channel = 0, const uint8_t *bssid = nullptr);
+    void beginArmedConnect();
+    void hardenStaRadio();
     void startNtpSync();
     void loadSavedCreds();
     void saveCreds(const char *ssid, const char *pass);
@@ -85,6 +90,15 @@ private:
     uint8_t  _htmlProbeTries   = 0;
     uint8_t  _cgbPassAttempt   = 0; // 0=empty/user, 1=tried 12345678
     bool     _joinIsCgbDevice  = false;
+
+    // Deferred SoftAP/router join (disconnect → settle → begin with channel/BSSID)
+    bool     _connectArmed     = false;
+    uint32_t _connectArmedAtMs = 0;
+    char     _joinSsid[33]     = {0};
+    char     _joinPass[65]     = {0};
+    int32_t  _joinChannel      = 0;
+    uint8_t  _joinBssid[6]     = {0};
+    bool     _joinHasBssid     = false;
 };
 
 // ============================================================================

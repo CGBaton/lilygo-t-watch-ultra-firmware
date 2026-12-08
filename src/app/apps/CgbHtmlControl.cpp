@@ -30,10 +30,12 @@ static constexpr int kContentX    = 14;
 static constexpr int kContentW    = 382;
 static constexpr int kHalfW       = 186;
 static constexpr int kHalfGap     = 10;
-static constexpr int kRowGap      = 6;
+static constexpr int kRowGap      = 4;
 static constexpr int kViewportTop = 74;
 static constexpr int kViewportBot = 438;
 static constexpr int kViewportH   = kViewportBot - kViewportTop;
+// Extra scroll room so last widgets can move above the footer tap zone
+static constexpr int kScrollPadBottom = 160;
 static constexpr uint32_t kSliderThrottleMs = 80;
 
 // Match render() chrome geometry (fat-finger padding around drawn buttons)
@@ -619,9 +621,9 @@ bool CgbHtmlControl::parseHtml(const char *html, size_t len) {
 }
 
 void CgbHtmlControl::rebuildLayout() {
-    // Dense layout: pack more controls into first viewport (364px)
-    const int circleFull = (_widgetCount >= 6) ? 88 : ((_widgetCount >= 4) ? 100 : ((_widgetCount >= 3) ? 112 : 128));
-    const int circleHalf = (_widgetCount >= 6) ? 84 : ((_widgetCount >= 4) ? 92  : ((_widgetCount >= 3) ? 100 : 112));
+    // Dense layout: fit more controls; pad bottom so last rows can scroll above footer
+    const int circleFull = (_widgetCount >= 8) ? 72 : ((_widgetCount >= 6) ? 80 : ((_widgetCount >= 4) ? 92 : ((_widgetCount >= 3) ? 104 : 118)));
+    const int circleHalf = (_widgetCount >= 8) ? 70 : ((_widgetCount >= 6) ? 76 : ((_widgetCount >= 4) ? 86 : ((_widgetCount >= 3) ? 96 : 108)));
 
     auto heightOf = [&](const Widget &item, bool paired) -> int {
         if ((item.type == WidgetType::BUTTON || item.type == WidgetType::TOGGLE) &&
@@ -629,10 +631,10 @@ void CgbHtmlControl::rebuildLayout() {
             return paired ? circleHalf : circleFull;
         }
         switch (item.type) {
-            case WidgetType::SLIDER: return 70;
-            case WidgetType::VALUE:  return 48;
-            case WidgetType::TEXTIN: return 48;
-            default: return 46; // plain buttons
+            case WidgetType::SLIDER: return 62;
+            case WidgetType::VALUE:  return 42;
+            case WidgetType::TEXTIN: return 42;
+            default: return 40; // plain buttons
         }
     };
 
@@ -662,7 +664,9 @@ void CgbHtmlControl::rebuildLayout() {
         y += h + kRowGap;
         ++i;
     }
-    _contentHeight = (y > 0) ? (y - kRowGap) : 0;
+    int stackH = (y > 0) ? (y - kRowGap) : 0;
+    // Always add pad when there is content so lower widgets can scroll into tap-safe zone
+    _contentHeight = (stackH > 0) ? (stackH + kScrollPadBottom) : 0;
     int maxScroll = (_contentHeight > kViewportH) ? (_contentHeight - kViewportH) : 0;
     if (_scrollY > maxScroll) _scrollY = maxScroll;
     if (_scrollY < 0) _scrollY = 0;
@@ -1008,9 +1012,12 @@ int CgbHtmlControl::maxScrollY() const {
 }
 
 int CgbHtmlControl::pageStep() const {
-    // One viewport page; keep at least 120 so tiny overflow still advances
-    int step = kViewportH - 24;
-    if (step < 120) step = 120;
+    int maxS = maxScrollY();
+    if (maxS <= 0) return kViewportH;
+    // Prefer nearly-full viewport pages; if barely overflowing, one DOWN reaches end
+    int step = kViewportH - 48;
+    if (step > maxS) step = maxS;
+    if (step < 72) step = (maxS < 72) ? maxS : 72;
     return step;
 }
 
@@ -1240,9 +1247,10 @@ bool CgbHtmlControl::handleControlTouch(const TouchEvent &ev) {
         const int dx = ev.x - ev.startX;
         const int dy = ev.y - ev.startY;
 
+        // Slider locks only on horizontal-dominant moves — vertical drag must scroll
         if (_pressIdx >= 0 && _pressIdx < _widgetCount &&
             _widgets[_pressIdx].type == WidgetType::SLIDER) {
-            if (abs(dx) >= 8 || abs(dy) >= 8) {
+            if (abs(dx) >= 10 && abs(dx) > abs(dy)) {
                 _dragSliderIdx = _pressIdx;
                 _pressConsumed = true;
                 applySliderFromX(_widgets[_dragSliderIdx], ev.x, false);
@@ -1250,16 +1258,16 @@ bool CgbHtmlControl::handleControlTouch(const TouchEvent &ev) {
             }
         }
 
-        // Vertical-only content scroll (not when chrome was pressed)
+        // Vertical content scroll (finger drag). Easy threshold so bottom rows are reachable.
         int maxScroll = maxScrollY();
-        if (maxScroll > 0 && abs(dy) >= 18 && abs(dy) > (abs(dx) * 3) / 2) {
+        if (maxScroll > 0 && abs(dy) >= 8 && abs(dy) >= abs(dx)) {
             int prevY = (_dragScrollLastY >= 0) ? _dragScrollLastY : ev.startY;
             int dyFinger = ev.y - prevY;
             _scrollY -= dyFinger;
             if (_scrollY < 0) _scrollY = 0;
             if (_scrollY > maxScroll) _scrollY = maxScroll;
             _dragScrollLastY = ev.y;
-            _pressConsumed = true;
+            _pressConsumed = true; // don't fire widget after intentional scroll
             _dirty = true;
             return false;
         }

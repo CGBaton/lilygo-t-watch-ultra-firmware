@@ -223,19 +223,29 @@ void WifiApp::tryHtmlProbe() {
     }
 }
 
+void WifiApp::hardenStaRadio() {
+    WiFi.persistent(false);
+    WiFi.setSleep(false);
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    // Max legal TX helps short-range SoftAP association vs phones
+    WiFi.setTxPower(WIFI_POWER_19_5dBm);
+    configureWifiCountry13();
+}
+
 void WifiApp::setEnabled(bool on) {
     if (on == _enabled) return;
     _enabled = on;
     if (on) {
-        WiFi.persistent(false);
+        // Clean leave any AP/ESP-NOW mode left by NOTES/CHAT/ESP apps
+        WiFi.softAPdisconnect(true);
         WiFi.mode(WIFI_STA);
-        WiFi.setSleep(false);
+        hardenStaRadio();
         WiFi.setAutoReconnect(false);
-        WiFi.disconnect(false, false); // Clear stale STA state without disabling radio
-        configureWifiCountry13();
+        WiFi.disconnect(false, true); // drop stale STA IP without wiping NVS (persistent=false)
 
         _scanning = false;
         _connecting = false;
+        _connectArmed = false;
         _ntpSyncing = false;
         _netCount = 0;
         _html.close();
@@ -250,6 +260,7 @@ void WifiApp::setEnabled(bool on) {
         _htmlProbePending = false;
         _htmlProbeFailed  = false;
         _htmlProbeTries   = 0;
+        _connectArmed = false;
         WiFi.scanDelete();
         WiFi.disconnect(false, false);
         WiFi.mode(WIFI_OFF);
@@ -288,6 +299,14 @@ void WifiApp::startScan() {
             _nets[i].rssi      = WiFi.RSSI(i);
             _nets[i].channel   = WiFi.channel(i);
             _nets[i].encrypted = (WiFi.encryptionType(i) != WIFI_AUTH_OPEN);
+            uint8_t *b = WiFi.BSSID(i);
+            if (b) {
+                memcpy(_nets[i].bssid, b, 6);
+                _nets[i].hasBssid = true;
+            } else {
+                memset(_nets[i].bssid, 0, 6);
+                _nets[i].hasBssid = false;
+            }
         }
         WiFi.scanDelete();
         _page = 0;
@@ -298,7 +317,37 @@ void WifiApp::startScan() {
     }
 }
 
-void WifiApp::startConnect(const char *ssid, const char *pass) {
+void WifiApp::beginArmedConnect() {
+    _connectArmed = false;
+    if (!_enabled || !_joinSsid[0]) return;
+
+    hardenStaRadio();
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(!_joinIsCgbDevice); // SoftAP: avoid reconnect storms that drop STA
+
+    const char *pass = _joinPass[0] ? _joinPass : nullptr;
+    const uint8_t *bssid = _joinHasBssid ? _joinBssid : nullptr;
+    int32_t ch = (_joinChannel >= 1 && _joinChannel <= 13) ? _joinChannel : 0;
+
+    // Channel + BSSID make ESP32↔ESP SoftAP association reliable (phones tolerate omniscient scan)
+    if (pass) {
+        WiFi.begin(_joinSsid, pass, ch, bssid, true);
+    } else {
+        // Open SoftAP: never pass "" (some stacks treat empty as WPA secret)
+        WiFi.begin(_joinSsid, (const char *)nullptr, ch, bssid, true);
+    }
+
+    _connecting = true;
+    _connectStartMs = millis();
+    Serial.printf("[WIFI] begin ssid='%s' pass=%s ch=%ld bssid=%s\n",
+                  _joinSsid,
+                  pass ? "yes" : "open",
+                  static_cast<long>(ch),
+                  bssid ? "yes" : "no");
+    snprintf(_statusMsg, sizeof(_statusMsg), "JOIN %.14s", _joinSsid);
+}
+
+void WifiApp::startConnect(const char *ssid, const char *pass, int32_t channel, const uint8_t *bssid) {
     if (!_enabled || !ssid || !*ssid) return;
     _pendingScanAtMs = 0;
     _html.close();
@@ -311,16 +360,47 @@ void WifiApp::startConnect(const char *ssid, const char *pass) {
     }
     _joinIsCgbDevice = isCgbDeviceSsid(ssid);
     saveCreds(ssid, pass ? pass : "");
-    WiFi.setAutoReconnect(!_joinIsCgbDevice); // SoftAP devices: no router-style reconnect storm
-    WiFi.disconnect(false, false);
+
+    strncpy(_joinSsid, ssid, sizeof(_joinSsid) - 1);
+    _joinSsid[sizeof(_joinSsid) - 1] = '\0';
     if (pass && *pass) {
-        WiFi.begin(ssid, pass);
+        strncpy(_joinPass, pass, sizeof(_joinPass) - 1);
+        _joinPass[sizeof(_joinPass) - 1] = '\0';
     } else {
-        WiFi.begin(ssid);
+        _joinPass[0] = '\0';
     }
-    _connecting = true;
-    _connectStartMs = millis();
+    _joinChannel = channel;
+    if (bssid) {
+        memcpy(_joinBssid, bssid, 6);
+        _joinHasBssid = true;
+    } else {
+        memset(_joinBssid, 0, 6);
+        _joinHasBssid = false;
+        // Recover channel/BSSID from last scan if caller omitted them
+        for (int i = 0; i < _netCount; ++i) {
+            if (strcmp(_nets[i].ssid, ssid) == 0) {
+                if (_joinChannel <= 0) _joinChannel = _nets[i].channel;
+                if (_nets[i].hasBssid) {
+                    memcpy(_joinBssid, _nets[i].bssid, 6);
+                    _joinHasBssid = true;
+                }
+                break;
+            }
+        }
+    }
+
+    // SoftAP association fails often if begin() races disconnect — settle first
+    hardenStaRadio();
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(false);
+    WiFi.disconnect(false, true);
+    _connecting = false;
+    _connectArmed = true;
+    _connectArmedAtMs = millis() + (_joinIsCgbDevice ? 220 : 120);
     snprintf(_statusMsg, sizeof(_statusMsg), "JOIN %.14s", ssid);
+    Serial.printf("[WIFI] arm join ssid='%s' ch=%ld cgb=%d settle=%u\n",
+                  _joinSsid, static_cast<long>(_joinChannel),
+                  _joinIsCgbDevice ? 1 : 0, _joinIsCgbDevice ? 220u : 120u);
 }
 
 void WifiApp::startNtpSync() {
@@ -345,10 +425,22 @@ bool WifiApp::update(HardwareManager &hw, ThemeManager &themes) {
         return true;
     }
 
+    // Deferred SoftAP/router begin after disconnect settle
+    if (_connectArmed && static_cast<int32_t>(now - _connectArmedAtMs) >= 0) {
+        beginArmedConnect();
+        return true;
+    }
+
     if (now - _lastPollMs < 200) return false;
     _lastPollMs = now;
 
     bool dirty = false;
+
+    // Keep SoftAP links awake — modem sleep can make AP drop / miss the STA
+    if (WiFi.status() == WL_CONNECTED && (_joinIsCgbDevice || isSoftApLikeLink() || _html.active())) {
+        WiFi.setSleep(false);
+        esp_wifi_set_ps(WIFI_PS_NONE);
+    }
 
     // Async Wi-Fi scan completion check
     if (_scanning) {
@@ -363,6 +455,14 @@ bool WifiApp::update(HardwareManager &hw, ThemeManager &themes) {
                 _nets[i].rssi      = WiFi.RSSI(i);
                 _nets[i].channel   = WiFi.channel(i);
                 _nets[i].encrypted = (WiFi.encryptionType(i) != WIFI_AUTH_OPEN);
+                uint8_t *b = WiFi.BSSID(i);
+                if (b) {
+                    memcpy(_nets[i].bssid, b, 6);
+                    _nets[i].hasBssid = true;
+                } else {
+                    memset(_nets[i].bssid, 0, 6);
+                    _nets[i].hasBssid = false;
+                }
             }
             WiFi.scanDelete();
             _page = 0;
@@ -382,25 +482,34 @@ bool WifiApp::update(HardwareManager &hw, ThemeManager &themes) {
         if (st == WL_CONNECTED) {
             _connecting = false;
             _cgbPassAttempt = 0;
+            hardenStaRadio(); // stay associated — SoftAP LED/STA detect needs a live client
             IPAddress ip = WiFi.localIP();
+            IPAddress gw = WiFi.gatewayIP();
+            Serial.printf("[WIFI] ASSOCIATED ssid='%s' ch=%d rssi=%d ip=%u.%u.%u.%u gw=%u.%u.%u.%u\n",
+                          WiFi.SSID().c_str(), WiFi.channel(), WiFi.RSSI(),
+                          ip[0], ip[1], ip[2], ip[3],
+                          gw[0], gw[1], gw[2], gw[3]);
             snprintf(_statusMsg, sizeof(_statusMsg), "IP %u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
             _htmlProbeTries = 0;
-            // SoftAP HTTP servers often need >350ms after STA join
-            scheduleHtmlProbe(isSoftApLikeLink() ? 900 : 500);
+            // SoftAP DHCP/HTTP need settle; keep STA up during probe (no disconnect)
+            scheduleHtmlProbe(isSoftApLikeLink() || _joinIsCgbDevice ? 1100 : 500);
             dirty = true;
-        } else if (st == WL_CONNECT_FAILED || st == WL_NO_SSID_AVAIL || (now - _connectStartMs > 12000)) {
+        } else if (st == WL_CONNECT_FAILED || st == WL_NO_SSID_AVAIL || (now - _connectStartMs > 14000)) {
             // CGB SoftAP common-password fallback: empty → 12345678 → keyboard
             if (_joinIsCgbDevice && _cgbPassAttempt == 0 &&
-                (_passBuf[0] == '\0') &&
+                (_joinPass[0] == '\0') &&
                 (strcmp(_savedPass, "12345678") != 0)) {
                 _cgbPassAttempt = 1;
                 Serial.println("[WIFI] CGB SoftAP: retry with default pass 12345678");
-                startConnect(_targetSsid, "12345678");
+                startConnect(_joinSsid[0] ? _joinSsid : _targetSsid, "12345678",
+                             _joinChannel, _joinHasBssid ? _joinBssid : nullptr);
                 dirty = true;
             } else {
                 _connecting = false;
                 WiFi.setAutoReconnect(false);
                 snprintf(_statusMsg, sizeof(_statusMsg), "CONNECT FAILED");
+                Serial.printf("[WIFI] CONNECT FAILED status=%d ssid='%s'\n",
+                              static_cast<int>(st), _joinSsid);
                 if (_joinIsCgbDevice) {
                     // Open on-watch keyboard for custom SoftAP password
                     _kbPage = 0;
@@ -521,19 +630,29 @@ bool WifiApp::handleTouch(const TouchEvent &ev, HardwareManager &hw, ThemeManage
                 strncpy(_targetSsid, _nets[idx].ssid, sizeof(_targetSsid) - 1);
                 _targetSsid[sizeof(_targetSsid) - 1] = '\0';
                 _cgbPassAttempt = 0;
+                const uint8_t *bssid = _nets[idx].hasBssid ? _nets[idx].bssid : nullptr;
+                const int32_t ch = _nets[idx].channel;
                 if (!_nets[idx].encrypted) {
-                    startConnect(_targetSsid, "");
+                    startConnect(_targetSsid, "", ch, bssid);
                 } else if (isCgbDeviceSsid(_targetSsid) && strcmp(_targetSsid, _savedSsid) != 0) {
                     // Prefer common SoftAP default before opening keyboard
-                    _passBuf[0] = '\0';
                     strncpy(_passBuf, "12345678", sizeof(_passBuf) - 1);
-                    startConnect(_targetSsid, _passBuf);
+                    _passBuf[sizeof(_passBuf) - 1] = '\0';
+                    startConnect(_targetSsid, _passBuf, ch, bssid);
                 } else {
                     if (strcmp(_targetSsid, _savedSsid) == 0) {
                         strncpy(_passBuf, _savedPass, sizeof(_passBuf) - 1);
                         _passBuf[sizeof(_passBuf) - 1] = '\0';
                     } else {
                         _passBuf[0] = '\0';
+                    }
+                    // Remember scan channel/BSSID for keyboard JOIN
+                    _joinChannel = ch;
+                    if (bssid) {
+                        memcpy(_joinBssid, bssid, 6);
+                        _joinHasBssid = true;
+                    } else {
+                        _joinHasBssid = false;
                     }
                     _kbPage = 0;
                     _kbOpen = true;
@@ -554,7 +673,8 @@ bool WifiApp::handleKeyboardTouch(int x, int y, HardwareManager &hw) {
     }
     if (rectHit(x, y, 296, 20, 98, 44)) {
         _kbOpen = false;
-        startConnect(_targetSsid, _passBuf);
+        startConnect(_targetSsid, _passBuf, _joinChannel,
+                     _joinHasBssid ? _joinBssid : nullptr);
         return true;
     }
 
