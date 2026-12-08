@@ -295,12 +295,9 @@ void WatchUI::handleTouch(const TouchEvent &ev) {
             else _dirty = true;
             break;
         case Screen::APP_AI:
+            // AI uses BLE phone bridge (no Wi‑Fi hotspot). WifiApp SoftAP HTML unchanged.
             if (_aiApp.handleTouch(ev)) {
                 switchScreen(Screen::APPS_GRID);
-            } else if (_aiApp.wantsOpenWifi()) {
-                _aiApp.clearOpenWifi();
-                _wifiApp.ensureOnAndScan(); // non-blocking enable+scan
-                switchScreen(Screen::APP_WIFI);
             } else {
                 _dirty = true;
             }

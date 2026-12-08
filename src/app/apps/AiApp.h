@@ -4,17 +4,22 @@
 #include "../../hw/HardwareManager.h"
 #include "../ThemeManager.h"
 
-#include <freertos/FreeRTOS.h>
-#include <freertos/task.h>
 #include <stdint.h>
 #include <stddef.h>
 
-// Thin-client Google AI Mode viewer over phone hotspot Wi‑Fi.
-// All network I/O runs on a FreeRTOS worker — UI loop never blocks.
+// Thin-client AI over Bluetooth LE (phone holds internet).
+// Watch advertises Nordic UART–style GATT; companion app calls AI HTTP.
+// UI never blocks on network; BLE I/O is non-blocking.
 class AiApp {
 public:
     static constexpr size_t MAX_QUERY  = 160;
     static constexpr size_t MAX_ANSWER = 1800;
+
+    // Nordic UART Service (NUS) UUIDs — phone discovers CGB-AI
+    static constexpr const char *BLE_ADV_NAME = "CGB-AI";
+    static constexpr const char *NUS_SERVICE_UUID = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E";
+    static constexpr const char *NUS_RX_UUID     = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"; // phone → watch (write)
+    static constexpr const char *NUS_TX_UUID     = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"; // watch → phone (notify)
 
     void onEnter();
     void onExit();
@@ -22,32 +27,30 @@ public:
     bool handleTouch(const TouchEvent &ev); // true = leave to APPS_GRID
     void render(Canvas &c, const ColorTheme &theme);
 
-    // WIFI chrome button: cancel HTTP and ask WatchUI to open WifiApp
-    bool wantsOpenWifi() const { return _openWifi; }
-    void clearOpenWifi() { _openWifi = false; }
-    bool isBusy() const { return _jobRunning; }
+    // Legacy stub: Wi‑Fi chrome removed; always false (WifiApp SoftAP untouched).
+    bool wantsOpenWifi() const { return false; }
+    void clearOpenWifi() {}
+    bool isBusy() const { return _awaitingAnswer; }
 
-    void runSelfTest(); // offline only — never blocks on network
+    void runSelfTest(); // offline only — never blocks
+
+    // Called from NimBLE callbacks (keep tiny / non-blocking)
+    void onBleConnect(bool connected);
+    void onBleRx(const uint8_t *data, size_t len);
 
 private:
     enum class View : uint8_t { MAIN = 0, KEYBOARD };
     enum class KbPage : uint8_t { RU = 0, LOWER, UPPER, SYM };
 
-    void refreshWifiStatusOnly(); // non-blocking status string
-    void startAskAsync(const char *query);
-    void cancelJob();
-    void applyJobResult();
+    void refreshBtStatus();
+    void startBle();
+    void stopBle();
+    void startAskBle(const char *query);
+    void cancelAsk();
+    void pollIncoming();
+    void handlePhoneLine(const char *line);
+    bool notifyTx(const char *utf8Line);
 
-    static void askTaskThunk(void *arg);
-    void askTaskBody();
-
-    bool fetchGoogleAiMode(const char *queryEncoded, char *htmlBuf, size_t htmlCap);
-    bool fetchDuckDuckGo(const char *queryEncoded, char *jsonBuf, size_t jsonCap);
-    bool httpsGet(const char *url, char *bodyOut, size_t bodyCap, size_t *gotOut, int *httpCodeOut);
-
-    static void urlEncode(const char *in, char *out, size_t outCap);
-    static bool extractAttr(const char *html, const char *attr, char *out, size_t outCap);
-    static void stripHtmlToText(const char *html, char *out, size_t outCap);
     static void utf8Append(char *buf, size_t &len, size_t cap, const char *utf8Str);
     static size_t utf8CharLen(uint8_t lead);
     static void utf8Del(char *buf, size_t &len);
@@ -61,7 +64,6 @@ private:
     View     _view = View::MAIN;
     KbPage   _kbPage = KbPage::RU;
     bool     _dirty = true;
-    bool     _openWifi = false;
     int      _scrollY = 0;
     int      _answerLines = 0;
     int      _dragLastY = -1;
@@ -71,17 +73,24 @@ private:
     char     _draft[MAX_QUERY] = {};
     size_t   _draftLen = 0;
     char     _answer[MAX_ANSWER] = {};
-    char     _status[40] = "OPEN WI-FI HOTSPOT";
+    size_t   _answerLen = 0;
+    char     _status[40] = "BT WAIT";
     char     _source[24] = {};
 
-    // Worker job (UI reads results when _jobDone)
-    volatile bool _jobRunning = false;
-    volatile bool _jobDone = false;
-    volatile bool _jobCancel = false;
-    TaskHandle_t  _jobTask = nullptr;
-    char     _jobQuery[MAX_QUERY] = {};
-    char     _jobAnswer[MAX_ANSWER] = {};
-    char     _jobStatus[40] = {};
-    char     _jobSource[24] = {};
-    bool     _jobOk = false;
+    bool     _bleReady = false;
+    bool     _bleConnected = false;
+    bool     _awaitingAnswer = false;
+    bool     _answerStarted = false;
+    uint32_t _askStartedMs = 0;
+
+    // RX line assembly (phone may fragment writes)
+    char     _rxAcc[512] = {};
+    size_t   _rxAccLen = 0;
+
+    // Cross-callback flags (NimBLE callbacks → UI thread)
+    volatile bool _evtConnect = false;
+    volatile bool _evtDisconnect = false;
+    volatile bool _evtRx = false;
+    char     _rxPending[512] = {};
+    volatile size_t _rxPendingLen = 0;
 };
