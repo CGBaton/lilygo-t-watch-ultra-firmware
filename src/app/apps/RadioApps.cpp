@@ -116,37 +116,110 @@ bool WifiApp::isCgbDeviceSsid(const char *ssid) {
     return (strncmp(ssid, "CGB-", 4) == 0) || (strncmp(ssid, "CGB_", 4) == 0);
 }
 
-void WifiApp::scheduleHtmlProbe() {
+bool WifiApp::isSoftApLikeLink() const {
+    if (WiFi.status() != WL_CONNECTED) return false;
+    if (_joinIsCgbDevice || isCgbDeviceSsid(WiFi.SSID().c_str())) return true;
+    IPAddress lip = WiFi.localIP();
+    IPAddress gw  = WiFi.gatewayIP();
+    if (lip[0] == 192 && lip[1] == 168 && lip[2] == 4) return true;
+    if (gw[0] == 192 && gw[1] == 168 && gw[2] == 4 && gw[3] == 1) return true;
+    return false;
+}
+
+void WifiApp::scheduleHtmlProbe(uint32_t delayMs) {
     _htmlProbePending = true;
-    _htmlProbeAtMs = millis() + 350; // let SoftAP DHCP / HTTP settle
+    _htmlProbeFailed  = false;
+    _htmlProbeAtMs = millis() + delayMs; // SoftAP DHCP / HTTP need settle time
 }
 
 void WifiApp::tryHtmlProbe() {
     _htmlProbePending = false;
-    if (WiFi.status() != WL_CONNECTED) return;
+    if (WiFi.status() != WL_CONNECTED) {
+        _htmlProbeFailed = true;
+        snprintf(_statusMsg, sizeof(_statusMsg), "NO WIFI");
+        return;
+    }
 
     IPAddress gw = WiFi.gatewayIP();
     IPAddress lip = WiFi.localIP();
-    char host[24];
-    // Prefer SoftAP classic gateway when on 192.168.4.x, else use DHCP gateway
-    if (lip[0] == 192 && lip[1] == 168 && lip[2] == 4) {
-        snprintf(host, sizeof(host), "192.168.4.1");
-    } else if (gw != IPAddress((uint32_t)0)) {
-        snprintf(host, sizeof(host), "%u.%u.%u.%u", gw[0], gw[1], gw[2], gw[3]);
-    } else {
-        snprintf(host, sizeof(host), "192.168.4.1");
+    const bool softApLike = isSoftApLikeLink();
+
+    // Always try classic SoftAP AP IP, then DHCP gateway (if different)
+    char hosts[3][24];
+    int hostCount = 0;
+    auto addHost = [&](const char *h) {
+        if (!h || !*h || hostCount >= 3) return;
+        for (int i = 0; i < hostCount; ++i) {
+            if (strcmp(hosts[i], h) == 0) return;
+        }
+        strncpy(hosts[hostCount], h, sizeof(hosts[0]) - 1);
+        hosts[hostCount][sizeof(hosts[0]) - 1] = '\0';
+        ++hostCount;
+    };
+    addHost("192.168.4.1");
+    if (gw != IPAddress((uint32_t)0)) {
+        char gwBuf[24];
+        snprintf(gwBuf, sizeof(gwBuf), "%u.%u.%u.%u", gw[0], gw[1], gw[2], gw[3]);
+        addHost(gwBuf);
+    }
+    // Some SoftAPs put STA on 192.168.4.x with AP at .1 already covered;
+    // also try .1 of the STA subnet when not classic SoftAP.
+    if (!(lip[0] == 192 && lip[1] == 168 && lip[2] == 4)) {
+        char alt[24];
+        snprintf(alt, sizeof(alt), "%u.%u.%u.1", lip[0], lip[1], lip[2]);
+        addHost(alt);
     }
 
-    snprintf(_statusMsg, sizeof(_statusMsg), "PROBE HTML %s", host);
-    Serial.printf("[WIFI] HTML probe http://%s/ (ssid=%s)\n", host, WiFi.SSID().c_str());
-    bool ok = _html.fetchFromSoftAp(host);
+    snprintf(_statusMsg, sizeof(_statusMsg), "PROBE HTML...");
+    Serial.printf("[WIFI] HTML probe ssid=%s softApLike=%d lip=%u.%u.%u.%u gw=%u.%u.%u.%u\n",
+                  WiFi.SSID().c_str(), softApLike ? 1 : 0,
+                  lip[0], lip[1], lip[2], lip[3],
+                  gw[0], gw[1], gw[2], gw[3]);
+
+    bool ok = false;
+    for (int i = 0; i < hostCount && !ok; ++i) {
+        Serial.printf("[WIFI] try host %s (loose=%d)\n", hosts[i], softApLike ? 1 : 0);
+        ok = _html.fetchFromSoftAp(hosts[i], softApLike /* loose on SoftAP/CGB */);
+        if (!ok && softApLike) {
+            // SoftAP: one more attempt with loose forced even if fingerprint was strict
+            ok = _html.fetchFromSoftAp(hosts[i], true);
+        }
+    }
+
     if (ok) {
-        snprintf(_statusMsg, sizeof(_statusMsg), "HTML CTRL %d", _html.widgetCount());
-        Serial.printf("[WIFI] CGB HTML control page OK widgets=%d title=%s\n",
-                      _html.widgetCount(), _html.pageTitle());
+        _htmlProbeFailed = false;
+        _htmlProbeTries  = 0;
+        snprintf(_statusMsg, sizeof(_statusMsg), "HTML %d WIDGETS", _html.widgetCount());
+        Serial.printf("[WIFI] HTML CTRL OK widgets=%d title=%s host=%s\n",
+                      _html.widgetCount(), _html.pageTitle(), _html.host());
+        return;
+    }
+
+    // Retry a couple times on SoftAP — HTTP server may not be ready yet
+    if (softApLike && _htmlProbeTries < 2) {
+        ++_htmlProbeTries;
+        Serial.printf("[WIFI] SoftAP HTML retry %u (%s)\n",
+                      _htmlProbeTries, _html.lastError());
+        snprintf(_statusMsg, sizeof(_statusMsg), "RETRY %s",
+                 _html.lastError()[0] ? _html.lastError() : "HTML");
+        scheduleHtmlProbe(700);
+        return;
+    }
+
+    _htmlProbeFailed = true;
+    if (softApLike) {
+        if (_html.lastError()[0]) {
+            snprintf(_statusMsg, sizeof(_statusMsg), "%s", _html.lastError());
+        } else {
+            snprintf(_statusMsg, sizeof(_statusMsg), "NO PAGE");
+        }
+        Serial.printf("[WIFI] SoftAP HTML FAIL: %s (http=%d) — flash example_html_device?\n",
+                      _statusMsg, _html.lastHttpCode());
     } else {
-        Serial.println("[WIFI] No CGB HTML control page (normal router / non-CGB AP)");
-        // Keep normal WI-FI UI; status already shows IP from update()
+        // Normal home router: stay on IP / NTP UI, do not scare with SoftAP errors
+        IPAddress ip = WiFi.localIP();
+        snprintf(_statusMsg, sizeof(_statusMsg), "IP %u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+        Serial.println("[WIFI] No CGB HTML control page (normal router)");
     }
 }
 
@@ -167,12 +240,16 @@ void WifiApp::setEnabled(bool on) {
         _netCount = 0;
         _html.close();
         _htmlProbePending = false;
+        _htmlProbeFailed  = false;
+        _htmlProbeTries   = 0;
         snprintf(_statusMsg, sizeof(_statusMsg), "STARTING WI-FI...");
         // Defer scan 180 ms non-blockingly so ESP32-S3 STA radio fully starts before scan
         _pendingScanAtMs = millis() + 180;
     } else {
         _html.close();
         _htmlProbePending = false;
+        _htmlProbeFailed  = false;
+        _htmlProbeTries   = 0;
         WiFi.scanDelete();
         WiFi.disconnect(false, false);
         WiFi.mode(WIFI_OFF);
@@ -226,6 +303,8 @@ void WifiApp::startConnect(const char *ssid, const char *pass) {
     _pendingScanAtMs = 0;
     _html.close();
     _htmlProbePending = false;
+    _htmlProbeFailed  = false;
+    _htmlProbeTries   = 0;
     if (_scanning) {
         WiFi.scanDelete();
         _scanning = false;
@@ -305,7 +384,9 @@ bool WifiApp::update(HardwareManager &hw, ThemeManager &themes) {
             _cgbPassAttempt = 0;
             IPAddress ip = WiFi.localIP();
             snprintf(_statusMsg, sizeof(_statusMsg), "IP %u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
-            scheduleHtmlProbe();
+            _htmlProbeTries = 0;
+            // SoftAP HTTP servers often need >350ms after STA join
+            scheduleHtmlProbe(isSoftApLikeLink() ? 900 : 500);
             dirty = true;
         } else if (st == WL_CONNECT_FAILED || st == WL_NO_SSID_AVAIL || (now - _connectStartMs > 12000)) {
             // CGB SoftAP common-password fallback: empty → 12345678 → keyboard
@@ -402,7 +483,14 @@ bool WifiApp::handleTouch(const TouchEvent &ev, HardwareManager &hw, ThemeManage
         return false;
     }
     if (rectHit(x, y, 264, 88, 126, 44)) {
-        startNtpSync();
+        // On SoftAP / CGB links NTP is useless — use button as HTML probe/retry
+        if (isSoftApLikeLink() || _htmlProbeFailed || _joinIsCgbDevice) {
+            _htmlProbeTries = 0;
+            snprintf(_statusMsg, sizeof(_statusMsg), "PROBE HTML...");
+            scheduleHtmlProbe(120);
+        } else {
+            startNtpSync();
+        }
         return false;
     }
 
@@ -555,14 +643,20 @@ void WifiApp::renderMain(Canvas &c, const ColorTheme &theme, const ThemeManager 
     c.drawTextCentered(199, 103, _scanning ? "SCAN..." : "SCAN", 2, _enabled ? cPrimary : cDim, 1);
 
     bool connected = _enabled && (WiFi.status() == WL_CONNECTED);
+    bool softApUi = connected && (isSoftApLikeLink() || _htmlProbeFailed || _joinIsCgbDevice || _htmlProbePending);
     c.fillChamferRect(264, 88, 126, 44, 9, connected ? cActive : cSurface);
     c.drawChamferRect(264, 88, 126, 44, 9, 2, connected ? cPrimary : cDim);
-    c.drawTextCentered(327, 103, _ntpSyncing ? "NTP..." : "SYNC NTP", 2, connected ? cPrimary : cDim, 1);
+    const char *rightLbl = "SYNC NTP";
+    if (_ntpSyncing) rightLbl = "NTP...";
+    else if (softApUi) rightLbl = _htmlProbePending ? "PROBE.." : "HTML";
+    c.drawTextCentered(327, 103, rightLbl, 2, connected ? cPrimary : cDim, 1);
 
-    // Status Card (y=142..184)
+    // Status Card (y=142..184) — never hide SoftAP probe errors behind IP-only text
     c.fillChamferRect(20, 142, 370, 42, 8, cSurface);
     c.drawChamferRect(20, 142, 370, 42, 8, 1, cBorder);
-    if (connected && !_ntpSyncing) {
+    if (_htmlProbePending || _htmlProbeFailed || _ntpSyncing || !connected) {
+        c.drawText(32, 156, _statusMsg, 2, cPrimary, 1);
+    } else if (connected) {
         IPAddress ip = WiFi.localIP();
         char ipBuf[44];
         snprintf(ipBuf, sizeof(ipBuf), "OK %.14s (%u.%u.%u.%u)",

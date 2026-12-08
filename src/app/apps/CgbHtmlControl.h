@@ -51,9 +51,16 @@ public:
     int widgetCount() const { return _widgetCount; }
     const Widget &widgetAt(int i) const { return _widgets[i]; }
 
-    bool loadHtml(const char *html, size_t len, const char *baseHost = "192.168.4.1");
-    bool fetchFromSoftAp(const char *hostIp = "192.168.4.1");
+    bool loadHtml(const char *html, size_t len, const char *baseHost = "192.168.4.1",
+                  bool looseDetect = true);
+    // Returns true and activates control UI on success.
+    // On failure: lastError() describes NO PAGE / HTTP code / EMPTY / PARSE.
+    bool fetchFromSoftAp(const char *hostIp = "192.168.4.1", bool looseDetect = true);
     void close();
+
+    const char *lastError() const { return _lastError; }
+    int lastHttpCode() const { return _lastHttpCode; }
+    const char *host() const { return _host; }
 
     bool update();
     bool handleTouch(const TouchEvent &ev);
@@ -77,7 +84,7 @@ private:
                    int16_t minV, int16_t maxV, int16_t step, int16_t value,
                    const char *text, uint8_t flags, uint16_t color565);
 
-    static bool looksLikeCgbControl(const char *html, size_t len);
+    static bool looksLikeCgbControl(const char *html, size_t len, bool looseDetect);
     static uint16_t parseHexColor(const char *s);
     static void copyTrunc(char *dst, size_t cap, const char *src);
     static bool attrEq(const char *tag, size_t tagLen, const char *name, char *out, size_t outCap);
@@ -109,4 +116,7 @@ private:
 
     char     _toast[40] = {};
     uint32_t _toastUntilMs = 0;
+
+    char     _lastError[32] = {};
+    int      _lastHttpCode  = 0;
 };

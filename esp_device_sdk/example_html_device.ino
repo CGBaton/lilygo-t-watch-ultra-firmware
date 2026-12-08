@@ -17,18 +17,25 @@
 #include <WiFi.h>
 #include <WebServer.h>
 
-#ifndef LED_BUILTIN
-  #define LED_BUILTIN 2
-#endif
-
-// ESP32-C3 SuperMini often uses GPIO8 active-LOW blue LED — override if needed:
-// #define LED_PIN 8
-// #define LED_ACTIVE_LOW 1
-#ifndef LED_PIN
-  #define LED_PIN LED_BUILTIN
-#endif
-#ifndef LED_ACTIVE_LOW
-  #define LED_ACTIVE_LOW 0
+// ESP32-C3 SuperMini: blue LED = GPIO8 active-LOW.
+// Classic ESP32 DevKit: usually GPIO2 active-HIGH.
+#if defined(CONFIG_IDF_TARGET_ESP32C3) || defined(ARDUINO_ESP32C3_DEV)
+  #ifndef LED_PIN
+    #define LED_PIN 8
+  #endif
+  #ifndef LED_ACTIVE_LOW
+    #define LED_ACTIVE_LOW 1
+  #endif
+#else
+  #ifndef LED_BUILTIN
+    #define LED_BUILTIN 2
+  #endif
+  #ifndef LED_PIN
+    #define LED_PIN LED_BUILTIN
+  #endif
+  #ifndef LED_ACTIVE_LOW
+    #define LED_ACTIVE_LOW 0
+  #endif
 #endif
 
 static constexpr const char *kApSsid = "CGB-LEDTEST";

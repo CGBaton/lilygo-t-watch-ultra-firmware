@@ -249,23 +249,29 @@ void CgbHtmlControl::innerText(const char *openEnd, const char *closeName, char 
     out[n] = '\0';
 }
 
-bool CgbHtmlControl::looksLikeCgbControl(const char *html, size_t len) {
+bool CgbHtmlControl::looksLikeCgbControl(const char *html, size_t len, bool looseDetect) {
     if (!html || len < 8) return false;
     // Explicit markers preferred
     if (cgbStrCaseStr(html, "cgb-ui") || cgbStrCaseStr(html, "data-cgb") ||
-        cgbStrCaseStr(html, "name=\"cgb-control\"") || cgbStrCaseStr(html, "name='cgb-control'")) {
+        cgbStrCaseStr(html, "name=\"cgb-control\"") || cgbStrCaseStr(html, "name='cgb-control'") ||
+        cgbStrCaseStr(html, "cgb-control")) {
         return true;
     }
-    // Dialect fingerprint: data-id / data-action plus a supported control tag
-    bool hasData = (cgbStrCaseStr(html, "data-id") != nullptr) || (cgbStrCaseStr(html, "data-action") != nullptr);
+    bool hasData = (cgbStrCaseStr(html, "data-id") != nullptr) ||
+                   (cgbStrCaseStr(html, "data-action") != nullptr);
     bool hasCtrl = (cgbStrCaseStr(html, "<button") != nullptr) ||
                    (cgbStrCaseStr(html, "type=\"checkbox\"") != nullptr) ||
                    (cgbStrCaseStr(html, "type='checkbox'") != nullptr) ||
                    (cgbStrCaseStr(html, "type=\"range\"") != nullptr) ||
                    (cgbStrCaseStr(html, "type='range'") != nullptr) ||
                    (cgbStrCaseStr(html, "class=\"value\"") != nullptr) ||
-                   (cgbStrCaseStr(html, "class='value'") != nullptr);
-    return hasData && hasCtrl;
+                   (cgbStrCaseStr(html, "class='value'") != nullptr) ||
+                   (cgbStrCaseStr(html, "<form") != nullptr);
+    // Strict path (home routers): require dialect attrs so captive portals don't hijack UI
+    if (hasData) return true;
+    // SoftAP / CGB devices: any control-looking HTML is enough
+    if (looseDetect && hasCtrl) return true;
+    return false;
 }
 
 void CgbHtmlControl::reset() {
@@ -285,6 +291,7 @@ void CgbHtmlControl::reset() {
     _draftLen = 0;
     _toast[0] = '\0';
     _toastUntilMs = 0;
+    // Keep lastError across reset only when explicitly cleared by callers
 }
 
 void CgbHtmlControl::close() {
@@ -527,64 +534,111 @@ void CgbHtmlControl::rebuildLayout() {
     if (_scrollY < 0) _scrollY = 0;
 }
 
-bool CgbHtmlControl::loadHtml(const char *html, size_t len, const char *baseHost) {
+bool CgbHtmlControl::loadHtml(const char *html, size_t len, const char *baseHost, bool looseDetect) {
     reset();
     if (baseHost && baseHost[0]) copyTrunc(_host, sizeof(_host), baseHost);
-    if (!looksLikeCgbControl(html, len)) return false;
-    if (!parseHtml(html, len)) return false;
+    if (!html || len == 0) {
+        copyTrunc(_lastError, sizeof(_lastError), "EMPTY");
+        return false;
+    }
+    // Prefer dialect fingerprint, but SoftAP pages may omit markers —
+    // still attempt parse and accept if widgets appear.
+    const bool fingerprint = looksLikeCgbControl(html, len, looseDetect);
+    if (!parseHtml(html, len) || _widgetCount <= 0) {
+        copyTrunc(_lastError, sizeof(_lastError), fingerprint ? "PARSE" : "NO CTRL");
+        _widgetCount = 0;
+        _active = false;
+        return false;
+    }
+    if (!fingerprint && !looseDetect) {
+        // Strict mode: reject accidental router admin pages without dialect attrs
+        _widgetCount = 0;
+        _active = false;
+        copyTrunc(_lastError, sizeof(_lastError), "NO CTRL");
+        return false;
+    }
+    if (!fingerprint && looseDetect) {
+        Serial.printf("[HTML] loose accept widgets=%d title=%s\n", _widgetCount, _title);
+    }
     _active = true;
     _dirty = true;
+    _lastError[0] = '\0';
+    _lastHttpCode = 200;
     return true;
 }
 
-bool CgbHtmlControl::fetchFromSoftAp(const char *hostIp) {
-    if (WiFi.status() != WL_CONNECTED) return false;
+bool CgbHtmlControl::fetchFromSoftAp(const char *hostIp, bool looseDetect) {
+    _lastError[0] = '\0';
+    _lastHttpCode = 0;
+    if (WiFi.status() != WL_CONNECTED) {
+        copyTrunc(_lastError, sizeof(_lastError), "NO WIFI");
+        return false;
+    }
     if (hostIp && hostIp[0]) copyTrunc(_host, sizeof(_host), hostIp);
 
     static char buf[MAX_HTML + 1];
     auto tryGet = [&](const char *path) -> int {
+        WiFiClient client;
         HTTPClient http;
-        char url[80];
+        char url[96];
         snprintf(url, sizeof(url), "http://%s%s", _host, path);
-        http.setTimeout(2500);
-        if (!http.begin(url)) return -1;
+        http.setTimeout(3500);
+        http.setReuse(false);
+        Serial.printf("[HTML] GET %s\n", url);
+        // Explicit WiFiClient is more reliable to SoftAP than URL-only begin()
+        if (!http.begin(client, url)) {
+            copyTrunc(_lastError, sizeof(_lastError), "BEGIN FAIL");
+            return -1;
+        }
+        http.addHeader("Connection", "close");
         int code = http.GET();
+        _lastHttpCode = code;
         if (code == 200) {
-            int sz = http.getSize();
-            WiFiClient *stream = http.getStreamPtr();
-            size_t got = 0;
-            if (stream) {
-                uint32_t t0 = millis();
-                while (got < MAX_HTML && (millis() - t0) < 4000) {
-                    if (!stream->available()) {
-                        if (!http.connected()) break;
-                        delay(5);
-                        continue;
-                    }
-                    int n = stream->readBytes(buf + got, MAX_HTML - got);
-                    if (n <= 0) break;
-                    got += static_cast<size_t>(n);
-                    if (sz > 0 && static_cast<int>(got) >= sz) break;
-                }
-            } else {
-                String body = http.getString();
-                got = body.length();
-                if (got > MAX_HTML) got = MAX_HTML;
-                memcpy(buf, body.c_str(), got);
-            }
-            buf[got] = '\0';
+            // getString() handles Content-Length and chunked SoftAP responses reliably
+            String body = http.getString();
             http.end();
-            if (got > 0 && loadHtml(buf, got, _host)) return static_cast<int>(got);
+            size_t got = body.length();
+            if (got == 0) {
+                copyTrunc(_lastError, sizeof(_lastError), "EMPTY");
+                return 0;
+            }
+            if (got > MAX_HTML) got = MAX_HTML;
+            memcpy(buf, body.c_str(), got);
+            buf[got] = '\0';
+            Serial.printf("[HTML] body %u bytes from %s%s\n",
+                          static_cast<unsigned>(got), _host, path);
+            if (loadHtml(buf, got, _host, looseDetect)) return static_cast<int>(got);
+            // loadHtml set _lastError (PARSE / NO CTRL)
             return 0;
         }
         http.end();
-        return (code > 0) ? -code : -1;
+        if (code > 0) {
+            snprintf(_lastError, sizeof(_lastError), "HTTP %d", code);
+            return -code;
+        }
+        copyTrunc(_lastError, sizeof(_lastError), "HTTP FAIL");
+        return -1;
     };
 
     int r = tryGet("/");
     if (r > 0) return true;
+    // Remember first error, but still try index.html
+    char firstErr[32];
+    copyTrunc(firstErr, sizeof(firstErr), _lastError);
+    int firstCode = _lastHttpCode;
+
     r = tryGet("/index.html");
-    return r > 0;
+    if (r > 0) return true;
+
+    if (_lastError[0] == '\0' || strcmp(_lastError, "EMPTY") == 0 ||
+        strcmp(_lastError, "NO CTRL") == 0 || strcmp(_lastError, "PARSE") == 0) {
+        // keep parse/empty detail
+    } else if (firstErr[0]) {
+        copyTrunc(_lastError, sizeof(_lastError), firstErr);
+        _lastHttpCode = firstCode;
+    }
+    if (_lastError[0] == '\0') copyTrunc(_lastError, sizeof(_lastError), "NO PAGE");
+    return false;
 }
 
 bool CgbHtmlControl::applyJsonState(const char *json, size_t len) {
@@ -666,10 +720,11 @@ bool CgbHtmlControl::applyResponseBody(const char *body, size_t len) {
     if (len > 0 && (body[0] == '{' || body[0] == '[')) {
         return applyJsonState(body, len);
     }
-    if (looksLikeCgbControl(body, len)) {
+    if (looksLikeCgbControl(body, len, true) || cgbStrCaseStr(body, "<button") ||
+        cgbStrCaseStr(body, "data-id") || cgbStrCaseStr(body, "<input")) {
         char hostCopy[24];
         copyTrunc(hostCopy, sizeof(hostCopy), _host);
-        return loadHtml(body, len, hostCopy);
+        return loadHtml(body, len, hostCopy, true);
     }
     return false;
 }

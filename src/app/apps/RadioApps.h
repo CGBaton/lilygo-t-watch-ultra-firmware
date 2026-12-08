@@ -44,8 +44,9 @@ private:
     void startNtpSync();
     void loadSavedCreds();
     void saveCreds(const char *ssid, const char *pass);
-    void scheduleHtmlProbe();
+    void scheduleHtmlProbe(uint32_t delayMs = 800);
     void tryHtmlProbe();
+    bool isSoftApLikeLink() const;
     static bool isCgbDeviceSsid(const char *ssid);
 
     bool handleKeyboardTouch(int x, int y, HardwareManager &hw);
@@ -79,7 +80,9 @@ private:
     // SoftAP HTML control (after successful join)
     CgbHtmlControl _html;
     bool     _htmlProbePending = false;
+    bool     _htmlProbeFailed  = false;
     uint32_t _htmlProbeAtMs    = 0;
+    uint8_t  _htmlProbeTries   = 0;
     uint8_t  _cgbPassAttempt   = 0; // 0=empty/user, 1=tried 12345678
     bool     _joinIsCgbDevice  = false;
 };
