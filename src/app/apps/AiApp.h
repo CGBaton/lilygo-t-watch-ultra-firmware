@@ -22,8 +22,8 @@ public:
     static constexpr const char *NUS_TX_UUID     = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"; // watch → phone (notify)
 
     void onEnter();
-    void onExit();
-    bool update(); // true if UI should redraw
+    void onExit(); // leaves UI only — BLE session stays up
+    bool update(); // true if UI should redraw; safe to call off-screen
     bool handleTouch(const TouchEvent &ev); // true = leave to APPS_GRID
     void render(Canvas &c, const ColorTheme &theme);
 
@@ -31,6 +31,7 @@ public:
     bool wantsOpenWifi() const { return false; }
     void clearOpenWifi() {}
     bool isBusy() const { return _awaitingAnswer; }
+    bool bleRunning() const { return _bleReady; }
 
     void runSelfTest(); // offline only — never blocks
 
@@ -44,7 +45,8 @@ private:
 
     void refreshBtStatus();
     void startBle();
-    void stopBle();
+    void stopBle();          // soft stop peers + adv (stack kept)
+    void userDisconnect();   // OFF button: drop link, then re-advertise
     void startAskBle(const char *query);
     void cancelAsk();
     void pollIncoming();

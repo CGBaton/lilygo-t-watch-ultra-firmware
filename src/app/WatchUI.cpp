@@ -172,8 +172,11 @@ void WatchUI::update() {
             _dirty = true;
         }
     }
-    if (_screen == Screen::APP_AI && _aiApp.update()) {
-        _dirty = true;
+    // Pump BLE RX/TX flags even when AI UI is not foreground (persist link on leave).
+    if (_aiApp.bleRunning()) {
+        if (_aiApp.update() && _screen == Screen::APP_AI) {
+            _dirty = true;
+        }
     }
 
     // Handle physical BOOT button (GPIO0) or PMU Power Key short press

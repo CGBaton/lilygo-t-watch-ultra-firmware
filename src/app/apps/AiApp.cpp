@@ -62,7 +62,7 @@ class AiBleServerCallbacks : public NimBLEServerCallbacks {
         (void)pServer;
         if (g_ai) {
             g_ai->onBleConnect(false);
-            // Re-advertise only while AI app is active
+            // Re-advertise while the BLE session is kept alive (including off AI UI)
             if (g_adv) g_adv->start();
         }
     }
@@ -300,9 +300,9 @@ void AiApp::startBle() {
 }
 
 void AiApp::stopBle() {
-    // Non-blocking soft stop — NEVER NimBLEDevice::deinit() on UI/exit (reboot/lag).
+    // Soft stop peers + advertising. NEVER NimBLEDevice::deinit() here (reboot/lag).
     cancelAsk();
-    g_ai = nullptr; // callbacks become no-ops immediately
+    g_ai = nullptr; // callbacks become no-ops until startBle reattaches
     _bleConnected = false;
     _awaitingAnswer = false;
     _rxAccLen = 0;
@@ -322,6 +322,15 @@ void AiApp::stopBle() {
     }
     refreshBtStatus();
     Serial.println("[AI] BLE soft-stop (stack kept)");
+}
+
+void AiApp::userDisconnect() {
+    // Explicit OFF from AI UI — drop phone link, then advertise again for APK reconnect.
+    Serial.println("[AI] user disconnect");
+    stopBle();
+    startBle();
+    snprintf(_status, sizeof(_status), "BT WAIT");
+    _dirty = true;
 }
 
 bool AiApp::notifyTx(const char *utf8Line) {
@@ -351,23 +360,19 @@ void AiApp::onEnter() {
     _scrollY = 0;
     _dragLastY = -1;
     _dirty = true;
-    _answer[0] = '\0';
-    _answerLen = 0;
-    _source[0] = '\0';
-    _awaitingAnswer = false;
-    _answerStarted = false;
-    _rxAccLen = 0;
-    _rxPendingLen = 0;
-    _evtConnect = false;
-    _evtDisconnect = false;
-    _evtRx = false;
+    // Reattach UI to the already-running BLE session when present.
+    // Do not wipe answer / RX / link state — leaving AI must keep the phone link.
     startBle();
     refreshBtStatus();
-    Serial.println("[AI] enter BLE thin-client");
+    Serial.printf("[AI] enter BLE thin-client connected=%d ready=%d\n",
+                  _bleConnected ? 1 : 0, _bleReady ? 1 : 0);
 }
 
 void AiApp::onExit() {
-    stopBle();
+    // Leave AI UI only. Keep Nordic UART session + advertising/link alive.
+    _view = View::MAIN;
+    _dragLastY = -1;
+    Serial.printf("[AI] leave UI (BLE kept) connected=%d\n", _bleConnected ? 1 : 0);
 }
 
 void AiApp::cancelAsk() {
@@ -584,12 +589,17 @@ bool AiApp::handleMainTouch(const TouchEvent &ev) {
         return true;
     }
 
-    // BT status / re-advertise tip (no Wi‑Fi navigation)
+    // Header BT chip: OFF when linked (explicit disconnect), else re-advertise
     if (hitRect(ev.x, ev.y, 300, 10, 100, 52)) {
-        if (!_bleReady) startBle();
-        else if (!_bleConnected && g_adv) g_adv->start();
-        refreshBtStatus();
-        _dirty = true;
+        if (_bleConnected) {
+            userDisconnect();
+        } else if (!_bleReady) {
+            startBle();
+        } else if (g_adv) {
+            g_adv->start();
+            refreshBtStatus();
+            _dirty = true;
+        }
         return false;
     }
 
@@ -627,6 +637,12 @@ bool AiApp::handleMainTouch(const TouchEvent &ev) {
             snprintf(_status, sizeof(_status), "CLEARED");
         }
         _dirty = true;
+        return false;
+    }
+
+    // Full-width DISCONNECT when phone is linked
+    if (_bleConnected && hitRect(ev.x, ev.y, 14, 208, 382, 40)) {
+        userDisconnect();
         return false;
     }
 
@@ -723,7 +739,7 @@ void AiApp::renderMain(Canvas &c, const ColorTheme &theme) {
 
     c.fillChamferRect(300, 14, 96, 44, 6, dark);
     c.drawChamferRect(300, 14, 96, 44, 6, 1, _bleConnected ? pri : dim);
-    c.drawTextCentered(348, 29, _bleConnected ? "BT OK" : "BT", 2, pri, 1);
+    c.drawTextCentered(348, 29, _bleConnected ? "OFF" : "BT", 2, pri, 1);
 
     c.fillChamferRect(14, 70, 382, 70, 8, dark);
     c.drawChamferRect(14, 70, 382, 70, 8, 1, pri);
@@ -744,20 +760,31 @@ void AiApp::renderMain(Canvas &c, const ColorTheme &theme) {
     c.drawChamferRect(210, 150, 186, 52, 7, 1, dim);
     c.drawTextCentered(303, 168, _awaitingAnswer ? "STOP" : "CLR", 2, mid, 1);
 
+    // Explicit disconnect control (leave-AI keeps the link; only this drops it)
+    const int statusY = _bleConnected ? 256 : 214;
+    const int sourceY = _bleConnected ? 280 : 238;
+    const int answerY = _bleConnected ? 298 : 258;
+    const int answerH = _bleConnected ? 140 : 180;
+    if (_bleConnected) {
+        c.fillChamferRect(14, 208, 382, 40, 6, dark);
+        c.drawChamferRect(14, 208, 382, 40, 6, 1, pri);
+        c.drawTextCentered(205, 220, "DISCONNECT", 2, pri, 1);
+    }
+
     char st[44];
     truncUtf8(st, sizeof(st), _status, 28);
-    c.drawText(18, 214, st, 2, mid, 1);
+    c.drawText(18, statusY, st, 2, mid, 1);
     if (_source[0]) {
         char src[28];
         snprintf(src, sizeof(src), "SRC %s", _source);
-        c.drawText(18, 238, src, 1, dim, 1);
+        c.drawText(18, sourceY, src, 1, dim, 1);
     } else {
-        c.drawText(18, 238, "PHONE APP = INTERNET", 1, dim, 1);
+        c.drawText(18, sourceY, "PHONE APP = INTERNET", 1, dim, 1);
     }
 
     // Answer box: full width of panel (scale 2 ≈ 12px/glyph → ~29 codepoints).
-    c.fillChamferRect(14, 258, 382, 180, 8, dark);
-    c.drawChamferRect(14, 258, 382, 180, 8, 1, dim);
+    c.fillChamferRect(14, answerY, 382, answerH, 8, dark);
+    c.drawChamferRect(14, answerY, 382, answerH, 8, 1, dim);
 
     static constexpr int kAnsMaxCp = 29;
     static constexpr int kAnsMaxLines = 64;
@@ -783,19 +810,19 @@ void AiApp::renderMain(Canvas &c, const ColorTheme &theme) {
         }
     }
     _answerLines = lineCount;
-    const int vis = 7;
+    const int vis = _bleConnected ? 5 : 7;
     int maxScroll = (lineCount > vis) ? (lineCount - vis) : 0;
     if (_scrollY > maxScroll) _scrollY = maxScroll;
     if (_scrollY < 0) _scrollY = 0;
     if (lineCount == 0) {
-        c.drawTextCentered(205, 330,
+        c.drawTextCentered(205, answerY + answerH / 2 - 8,
                            _awaitingAnswer ? "WAITING PHONE..." : "ANSWER APPEARS HERE",
                            2, dim, 1);
     } else {
         for (int row = 0; row < vis; ++row) {
             int li = _scrollY + row;
             if (li >= lineCount) break;
-            c.drawText(22, 272 + row * 22, lines[li], 2, pri, 1);
+            c.drawText(22, answerY + 14 + row * 22, lines[li], 2, pri, 1);
         }
     }
 
