@@ -22,16 +22,23 @@ public:
     static constexpr const char *NUS_TX_UUID     = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"; // watch → phone (notify)
 
     void onEnter();
-    void onExit(); // leaves UI only — BLE session stays up
+    void onExit(); // leaves UI only — BLE session stays up while screen ON
     bool update(); // true if UI should redraw; safe to call off-screen
     bool handleTouch(const TouchEvent &ev); // true = leave to APPS_GRID
     void render(Canvas &c, const ColorTheme &theme);
+
+    // Display sleep power policy: stop advertising; soft-stop if no GATT peer;
+    // keep an active phone link briefly, then soft-stop after idle timeout.
+    void onDisplaySleep();
+    void onDisplayWake();
 
     // Legacy stub: Wi‑Fi chrome removed; always false (WifiApp SoftAP untouched).
     bool wantsOpenWifi() const { return false; }
     void clearOpenWifi() {}
     bool isBusy() const { return _awaitingAnswer; }
     bool bleRunning() const { return _bleReady; }
+    bool bleConnected() const { return _bleConnected; }
+    bool allowAdvertise() const { return _bleReady && !_displayAsleep; }
 
     void runSelfTest(); // offline only — never blocks
 
@@ -87,6 +94,9 @@ private:
     bool     _awaitingAnswer = false;
     bool     _answerStarted = false;
     uint32_t _askStartedMs = 0;
+    volatile bool _displayAsleep = false;
+    uint32_t _sleepPeerSinceMs = 0;
+    static constexpr uint32_t kSleepPeerTimeoutMs = 5UL * 60UL * 1000UL; // keep link ≤5 min while asleep
 
     // RX line assembly (phone may fragment writes across BLE packets)
     static constexpr size_t RX_ACC_CAP = 1536;

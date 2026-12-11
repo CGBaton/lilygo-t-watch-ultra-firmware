@@ -111,6 +111,22 @@ void WifiApp::onEnter() {
     _kbOpen = false;
 }
 
+void WifiApp::onExit() {
+    // Leaving WI-FI app must not leave STA/SoftAP up with WIFI_PS_NONE —
+    // that alone can empty the battery in a day while the screen is off.
+    if (_enabled) {
+        Serial.println("[WIFI] onExit → WIFI_OFF");
+        setEnabled(false);
+    }
+}
+
+void WifiApp::suspendForSleep() {
+    if (_enabled) {
+        Serial.println("[WIFI] display sleep → WIFI_OFF");
+        setEnabled(false);
+    }
+}
+
 bool WifiApp::isCgbDeviceSsid(const char *ssid) {
     if (!ssid || !*ssid) return false;
     return (strncmp(ssid, "CGB-", 4) == 0) || (strncmp(ssid, "CGB_", 4) == 0);
@@ -1386,6 +1402,16 @@ void LoraApp::onEnter(HardwareManager &hw) {
     } else {
         _rxListening = false;
         snprintf(_status, sizeof(_status), "OFF (TAP PWR OR SEND)");
+    }
+}
+
+void LoraApp::onExit(HardwareManager &hw) {
+    _kbOpen = false;
+    if (_rxListening || hw.isLoraPowered()) {
+        _drv.powerOff(hw);
+        _rxListening = false;
+        snprintf(_status, sizeof(_status), "RADIO OFF");
+        Serial.println("[LORA] onExit → SX1262 power OFF");
     }
 }
 

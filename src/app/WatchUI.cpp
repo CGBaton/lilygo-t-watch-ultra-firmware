@@ -92,17 +92,38 @@ bool WatchUI::isSettingsSubScreen(Screen s) const {
            s == Screen::DATETIME || s == Screen::SYSTEM;
 }
 
+void WatchUI::enterIdlePower() {
+    Serial.println("[PWR] enterIdlePower (display sleep)");
+    _aiApp.onDisplaySleep();
+    _wifiApp.suspendForSleep();
+    if (_loraApp.isRadioActive() || _hw.isLoraPowered()) {
+        _loraApp.onExit(_hw);
+    }
+    // NOTES portal / ESP torch already block auto-sleep while active.
+    // CHAT/ESP stop ESP-NOW on their own onExit.
+    _lastSleepBlePumpMs = 0;
+}
+
+void WatchUI::leaveIdlePower() {
+    Serial.println("[PWR] leaveIdlePower (display wake)");
+    _aiApp.onDisplayWake();
+}
+
 void WatchUI::switchScreen(Screen next) {
     if (_screen != next) {
         // Clean exit hooks
         if (_screen == Screen::APP_AI) {
             _aiApp.onExit();
+        } else if (_screen == Screen::APP_WIFI) {
+            _wifiApp.onExit();
         } else if (_screen == Screen::APP_NOTES) {
             _notesApp.onExit(_hw);
         } else if (_screen == Screen::APP_CHAT) {
             _chatApp.onExit(_hw);
         } else if (_screen == Screen::APP_ESP) {
             _espApp.onExit(_hw, _themes);
+        } else if (_screen == Screen::APP_LORA) {
+            _loraApp.onExit(_hw);
         } else if (_screen == Screen::APP_RFSCAN) {
             _rfScanApp.onExit(_hw);
         }
@@ -139,43 +160,61 @@ void WatchUI::switchScreen(Screen next) {
 void WatchUI::update() {
     _hw.update();
 
-    // Background updates (strictly non-blocking)
-    if (_wifiApp.update(_hw, _themes) && _screen == Screen::APP_WIFI) {
-        _dirty = true;
+    const bool screenAsleep = _hw.isScreenAsleep();
+    if (screenAsleep && !_wasScreenAsleep) {
+        enterIdlePower();
+    } else if (!screenAsleep && _wasScreenAsleep) {
+        leaveIdlePower();
     }
-    if (_screen == Screen::APP_CHAT && _chatApp.update(_hw)) {
-        _dirty = true;
-    }
-    if (_screen == Screen::APP_ESP) {
-        bool espWakeReq = false;
-        if (_espApp.update(_hw, _themes, espWakeReq)) {
+    _wasScreenAsleep = screenAsleep;
+
+    // Background updates (strictly non-blocking). Skip radio pumps while asleep.
+    if (!screenAsleep) {
+        if (_wifiApp.update(_hw, _themes) && _screen == Screen::APP_WIFI) {
             _dirty = true;
         }
-        if (espWakeReq) {
-            resetInactivityTimer();
-            if (_hw.isScreenAsleep()) {
-                _hw.wakeScreen(_espApp.isTorchActive() ? 255 : _themes.brightness());
+        if (_screen == Screen::APP_CHAT && _chatApp.update(_hw)) {
+            _dirty = true;
+        }
+        if (_screen == Screen::APP_ESP) {
+            bool espWakeReq = false;
+            if (_espApp.update(_hw, _themes, espWakeReq)) {
+                _dirty = true;
             }
+            if (espWakeReq) {
+                resetInactivityTimer();
+                if (_hw.isScreenAsleep()) {
+                    _hw.wakeScreen(_espApp.isTorchActive() ? 255 : _themes.brightness());
+                }
+                _dirty = true;
+            }
+        }
+        if (_screen == Screen::APP_LORA && _loraApp.update(_hw)) {
             _dirty = true;
         }
-    }
-    if (_screen == Screen::APP_LORA && _loraApp.update(_hw)) {
-        _dirty = true;
-    }
-    if (_screen == Screen::APP_RFSCAN && _rfScanApp.update(_hw)) {
-        _dirty = true;
-    }
-    if (_screen == Screen::APP_NOTES) {
-        _notesApp.update(_hw);
-        if (_notesApp.isDirty()) {
-            _notesApp.clearDirty();
+        if (_screen == Screen::APP_RFSCAN && _rfScanApp.update(_hw)) {
             _dirty = true;
         }
-    }
-    // Pump BLE RX/TX flags even when AI UI is not foreground (persist link on leave).
-    if (_aiApp.bleRunning()) {
-        if (_aiApp.update() && _screen == Screen::APP_AI) {
-            _dirty = true;
+        if (_screen == Screen::APP_NOTES) {
+            _notesApp.update(_hw);
+            if (_notesApp.isDirty()) {
+                _notesApp.clearDirty();
+                _dirty = true;
+            }
+        }
+        // Pump BLE while awake even off AI UI (persist link across calc ↔ AI).
+        if (_aiApp.bleRunning()) {
+            if (_aiApp.update() && _screen == Screen::APP_AI) {
+                _dirty = true;
+            }
+        }
+    } else if (_aiApp.bleRunning() && _aiApp.bleConnected()) {
+        // Sparse pump only while a phone link is kept during sleep (peer timeout).
+        const uint32_t now = millis();
+        if (_lastSleepBlePumpMs == 0 ||
+            static_cast<int32_t>(now - _lastSleepBlePumpMs) >= 500) {
+            _lastSleepBlePumpMs = now;
+            _aiApp.update();
         }
     }
 

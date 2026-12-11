@@ -94,6 +94,8 @@ private:
     void switchScreen(Screen next);
     void applyBrightnessFromSliderX(int touchX);
     bool isSettingsSubScreen(Screen s) const;
+    void enterIdlePower();  // display just went to sleep → radios down
+    void leaveIdlePower();  // display woke → restore AI BLE power only
 
     HardwareManager &_hw;
     ThemeManager &_themes;
@@ -112,8 +114,10 @@ private:
     Screen _screen             = Screen::WATCHFACE;
     bool _dirty                = true;
     bool _gridOpenedBySwipeUp  = true;
+    bool _wasScreenAsleep      = false;
     uint32_t _lastActMs        = 0;
     uint32_t _lastRenderMs     = 0;
+    uint32_t _lastSleepBlePumpMs = 0;
     uint8_t _lastSecond        = 255;
 
     WatchTime _editTime;

@@ -16,6 +16,8 @@ public:
     WifiApp();
 
     void onEnter();
+    void onExit(); // leave WI-FI UI → WIFI_OFF (no PS_NONE overnight)
+    void suspendForSleep(); // same as onExit; called on display sleep
     // Returns true if UI should redraw
     bool update(HardwareManager &hw, ThemeManager &themes);
     // Returns true if user wants to exit to APPS_GRID
@@ -192,11 +194,13 @@ public:
     explicit LoraApp(Sx1262Driver &drv);
 
     void onEnter(HardwareManager &hw);
+    void onExit(HardwareManager &hw); // stop RX + power rail when leaving
     bool update(HardwareManager &hw);
     bool handleTouch(const TouchEvent &ev, HardwareManager &hw);
     void render(Canvas &c, const ColorTheme &theme);
 
     bool isKeyboardOpen() const { return _kbOpen; }
+    bool isRadioActive() const { return _rxListening; }
 
 private:
     struct ChatMsg {

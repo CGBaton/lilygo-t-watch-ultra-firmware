@@ -195,5 +195,6 @@ void setup() {
 void loop() {
     pollSerialCommands();
     g_ui.update();
-    delay(5);
+    // Longer yield while the AMOLED is off — avoid busy-spinning the CPU overnight.
+    delay(g_hw.isScreenAsleep() ? 40 : 5);
 }
