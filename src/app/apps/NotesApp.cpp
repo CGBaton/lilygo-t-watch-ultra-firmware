@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <JPEGDEC.h>
 #include <PNGdec.h>
+#include <esp_task_wdt.h>
 
 namespace {
 
@@ -23,11 +24,20 @@ static constexpr const char *kUploadTmp = "/cgb_notes/_upload.bin";
 static constexpr const char *kApSsid   = "CGB-WATCH";
 static constexpr int kRowsPerPage      = 5;
 static constexpr size_t kMaxTextRead   = 16384;
-static constexpr uint32_t kMaxUploadBytes = 1600u * 1024u; // ~1.5 MB SoftAP cap
+// SoftAP + SD + decode budget: client downscales to ~410px JPEG; keep server cap tight
+static constexpr uint32_t kMaxUploadBytes = 512u * 1024u;
 static constexpr int kMaxImgW = 410;
 static constexpr int kMaxImgH = 1200;
 static constexpr float kMinZoom = 1.0f;
 static constexpr float kMaxZoom = 4.0f;
+
+static void notesFeedWatchdog() {
+    yield();
+    delay(0);
+#if defined(ESP_PLATFORM)
+    esp_task_wdt_reset();
+#endif
+}
 
 static bool hitRect(int px, int py, int x, int y, int w, int h) {
     return px >= x && px < (x + w) && py >= y && py < (y + h);
@@ -90,7 +100,7 @@ static const char kPortalHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate">
 <meta http-equiv="Pragma" content="no-cache">
-<title>CGB NOTES v3</title>
+<title>CGB NOTES v4</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 body{background:#000;color:#fff;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;padding:18px 14px 40px;max-width:520px;margin:0 auto;letter-spacing:.03em}
@@ -140,14 +150,15 @@ input[type=file]{display:block;width:100%;margin:0 0 10px;padding:12px 10px;back
 <div id="capBanner" class="banner">
   <b>PHOTO PICKER BLOCKED HERE</b>
   Xiaomi / Android captive login pages cannot open Gallery. Open this page in Chrome, then pick a photo.
-  <a id="aChrome" href="intent://192.168.4.1/?v=3#Intent;scheme=http;package=com.android.chrome;end">OPEN IN CHROME</a>
-  <a id="aBrowser" href="http://192.168.4.1/?v=3">OPEN http://192.168.4.1/?v=3</a>
+  <a id="aChrome" href="intent://192.168.4.1/?v=4#Intent;scheme=http;package=com.android.chrome;end">OPEN IN CHROME</a>
+  <a id="aBrowser" href="http://192.168.4.1/?v=4">OPEN http://192.168.4.1/?v=4</a>
   <button type="button" class="link" id="btnOpenWin">TRY WINDOW.OPEN</button>
 </div>
 
 <div class="hint" id="hintBox">
-  For photos: use <b>Chrome</b> (not the Wi‑Fi login sheet). URL: <a href="http://192.168.4.1/?v=3">http://192.168.4.1/?v=3</a>
-  · Xiaomi: Settings → Wi‑Fi → CGB-WATCH → leave network as-is → open Chrome → paste URL.
+  For photos: use <b>Chrome</b>. URL: <a href="http://192.168.4.1/?v=4">http://192.168.4.1/?v=4</a>
+  · Phone resizes to JPEG ≤410px before upload (HEIC must open in Chrome; else save as JPG).
+  · Max after resize ~400KB · watch stores ≤410×1200.
 </div>
 
 <div class="stat">
@@ -180,7 +191,7 @@ input[type=file]{display:block;width:100%;margin:0 0 10px;padding:12px 10px;back
   <img id="iPrev" class="prev" alt="">
   <button type="button" class="btn" id="btnImg" onclick="uploadImg()">UPLOAD PHOTO</button>
   <div class="msg" id="mImg"></div>
-  <div class="ver">PORTAL HTML v3 · FILE INPUT NATIVE</div>
+  <div class="ver">PORTAL HTML v4 · CLIENT JPEG RESIZE</div>
 </div>
 
 <div class="card">
@@ -189,8 +200,9 @@ input[type=file]{display:block;width:100%;margin:0 0 10px;padding:12px 10px;back
 </div>
 
 <script>
-const PORTAL_URL='http://192.168.4.1/?v=3';
-const CHROME_INTENT='intent://192.168.4.1/?v=3#Intent;scheme=http;package=com.android.chrome;end';
+const PORTAL_URL='http://192.168.4.1/?v=4';
+const CHROME_INTENT='intent://192.168.4.1/?v=4#Intent;scheme=http;package=com.android.chrome;end';
+const MAX_UPLOAD=450*1024;
 const $=id=>document.getElementById(id);
 function esc(s){return (s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
 
@@ -241,7 +253,7 @@ if(likelyCaptive()){
 
 async function loadList(){
   try{
-    const r=await fetch('/api/list?v=3');
+    const r=await fetch('/api/list?v=4');
     const d=await r.json();
     $('stStore').textContent='STORAGE: '+(d.storage==='SD'?'SD CARD':'INTERNAL FLASH');
     $('stFree').textContent=d.freeMB.toFixed(1)+' / '+d.totalMB.toFixed(1)+' MB FREE';
@@ -318,6 +330,62 @@ function armPickWatchdog(){
   el.addEventListener('focus',armPickWatchdog);
 });
 
+function loadImageEl(file){
+  return new Promise(function(resolve,reject){
+    const url=URL.createObjectURL(file);
+    const im=new Image();
+    im.onload=function(){URL.revokeObjectURL(url);resolve(im);};
+    im.onerror=function(){URL.revokeObjectURL(url);reject(new Error('CANNOT DECODE IMAGE (HEIC/WEBP?) — EXPORT JPG'));};
+    im.src=url;
+  });
+}
+
+async function fileToWatchJpeg(file){
+  // Prefer createImageBitmap (Chrome); fall back to <img>
+  let bmp=null;
+  if(window.createImageBitmap){
+    try{ bmp=await createImageBitmap(file); }catch(e){ bmp=null; }
+  }
+  let srcW=0,srcH=0,draw=null;
+  if(bmp){
+    srcW=bmp.width; srcH=bmp.height;
+    draw=function(ctx,w,h){ ctx.drawImage(bmp,0,0,w,h); bmp.close&&bmp.close(); };
+  }else{
+    const im=await loadImageEl(file);
+    srcW=im.naturalWidth||im.width; srcH=im.naturalHeight||im.height;
+    draw=function(ctx,w,h){ ctx.drawImage(im,0,0,w,h); };
+  }
+  if(!srcW||!srcH) throw new Error('BAD IMAGE SIZE');
+  let w=srcW,h=srcH;
+  if(w>410){ h=Math.max(1,Math.round(h*410/w)); w=410; }
+  if(h>1200){ w=Math.max(1,Math.round(w*1200/h)); h=1200; }
+  const cv=document.createElement('canvas');
+  cv.width=w; cv.height=h;
+  const ctx=cv.getContext('2d',{alpha:false});
+  ctx.fillStyle='#000'; ctx.fillRect(0,0,w,h);
+  ctx.imageSmoothingEnabled=true;
+  try{ ctx.imageSmoothingQuality='medium'; }catch(e){}
+  draw(ctx,w,h);
+  let q=0.72;
+  let blob=await new Promise(function(res){ cv.toBlob(res,'image/jpeg',q); });
+  if(!blob) throw new Error('JPEG ENCODE FAILED');
+  while(blob.size>MAX_UPLOAD && q>0.35){
+    q-=0.12;
+    blob=await new Promise(function(res){ cv.toBlob(res,'image/jpeg',q); });
+    if(!blob) throw new Error('JPEG ENCODE FAILED');
+  }
+  if(blob.size>MAX_UPLOAD) throw new Error('STILL TOO LARGE AFTER RESIZE');
+  return {blob:blob,w:w,h:h,bytes:blob.size};
+}
+
+function parseErr(t){
+  try{
+    const j=JSON.parse(t);
+    if(j&&j.error) return j.error;
+  }catch(e){}
+  return t||'UPLOAD FAILED';
+}
+
 async function uploadImg(){
   const f=activeFile||(($('iGallery').files&&$('iGallery').files[0])||($('iCamera').files&&$('iCamera').files[0]));
   if(!f){
@@ -325,24 +393,27 @@ async function uploadImg(){
     if(likelyCaptive()) showCaptiveBanner('OPEN IN CHROME TO PICK A PHOTO');
     return;
   }
-  if(f.size>1600*1024){$('mImg').textContent='FILE TOO LARGE (MAX ~1.5MB)';return;}
   const title=($('iTitle').value.trim()||(f.name||'photo').replace(/\.[^.]+$/,'')||'PHOTO').slice(0,56);
   $('btnImg').disabled=true;
-  $('mImg').textContent='UPLOADING PHOTO...';
+  $('mImg').textContent='RESIZING TO JPEG...';
   try{
+    const packed=await fileToWatchJpeg(f);
+    $('mImg').textContent='UPLOADING '+packed.w+'x'+packed.h+' ('+Math.round(packed.bytes/1024)+'KB)...';
     const form=new FormData();
     form.append('title',title);
-    form.append('file',f,f.name||'photo.jpg');
+    form.append('file',packed.blob,'photo.jpg');
     const r=await fetch('/api/add_image',{method:'POST',body:form});
     const t=await r.text();
-    if(!r.ok)throw new Error(t||('HTTP '+r.status));
+    if(!r.ok)throw new Error(parseErr(t));
+    let okMsg='PHOTO SAVED TO WATCH';
+    try{ const j=JSON.parse(t); if(j&&j.w) okMsg='SAVED '+j.w+'x'+j.h; }catch(e){}
     $('iTitle').value='';
     try{$('iGallery').value='';}catch(e){}
     try{$('iCamera').value='';}catch(e){}
     activeFile=null;
     $('iName').textContent='NO FILE SELECTED';
     $('iPrev').style.display='none';$('iPrev').removeAttribute('src');
-    $('mImg').textContent='PHOTO SAVED TO WATCH';
+    $('mImg').textContent=okMsg;
     await loadList();
   }catch(e){$('mImg').textContent='ERR: '+(e&&e.message?e.message:e);}
   $('btnImg').disabled=false;
@@ -378,8 +449,17 @@ static int jpegDrawRgb565(JPEGDRAW *pDraw) {
         uint16_t *dst = tgt->buf + static_cast<size_t>(pDraw->y + row) * tgt->width + pDraw->x;
         memcpy(dst, src + row * pDraw->iWidth, static_cast<size_t>(pDraw->iWidth) * 2u);
     }
+    // SoftAP + decode can run long on core0 — keep the task watchdog alive
+    static uint8_t s_feed;
+    if ((++s_feed & 0x07) == 0) {
+        notesFeedWatchdog();
+    }
     return 1;
 }
+
+// JPEGDEC is large — never put it on the HTTP-handler stack (camera reboot root cause)
+static JPEGDEC s_jpegDec;
+static PNG s_pngDec;
 
 struct PngDecodeTarget {
     uint16_t *buf = nullptr;
@@ -410,6 +490,8 @@ static int pngDrawRgb565(PNGDRAW *pDraw) {
         dst[x] = static_cast<uint16_t>((c << 8) | (c >> 8));
     }
     for (int x = copyW; x < tgt->width; ++x) dst[x] = 0;
+    static uint8_t s_pngFeed;
+    if ((++s_pngFeed & 0x0F) == 0) notesFeedWatchdog();
     return 1;
 }
 
@@ -426,12 +508,18 @@ static NotesApp::UploadKind detectUploadKind(const String &name, const String &m
     n.toLowerCase();
     String m = mime;
     m.toLowerCase();
+    if (n.endsWith(".heic") || n.endsWith(".heif") || m.indexOf("heic") >= 0 || m.indexOf("heif") >= 0) {
+        return NotesApp::UploadKind::NONE;
+    }
+    if (n.endsWith(".webp") || m.indexOf("webp") >= 0) {
+        return NotesApp::UploadKind::NONE;
+    }
     if (n.endsWith(".png") || m.indexOf("png") >= 0) return NotesApp::UploadKind::PNG;
     if (n.endsWith(".jpg") || n.endsWith(".jpeg") || m.indexOf("jpeg") >= 0 || m.indexOf("jpg") >= 0) {
         return NotesApp::UploadKind::JPEG;
     }
     if (n.endsWith(".rgb565")) return NotesApp::UploadKind::RGB565;
-    if (m.startsWith("image/")) return NotesApp::UploadKind::JPEG;
+    // Do NOT assume image/* is JPEG — Xiaomi HEIC often arrives as image/heic or empty name
     return NotesApp::UploadKind::NONE;
 }
 
@@ -935,7 +1023,7 @@ void NotesApp::handleHttpCaptiveRedirect() {
     // Cache-bust so phones do not keep a stale portal without native file inputs
     _web.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
     _web.sendHeader("Pragma", "no-cache");
-    _web.sendHeader("Location", "http://192.168.4.1/?v=3", true);
+    _web.sendHeader("Location", "http://192.168.4.1/?v=4", true);
     _web.send(302, "text/plain", "");
 }
 
@@ -943,9 +1031,47 @@ void NotesApp::handleHttpRoot() {
     _web.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
     _web.sendHeader("Pragma", "no-cache");
     _web.sendHeader("Expires", "0");
-    // Visible marker in serial so flash/content can be verified
-    Serial.println("[NOTES] Serving SoftAP portal HTML v3 (native file inputs)");
+    Serial.println("[NOTES] Serving SoftAP portal HTML v4 (client JPEG resize)");
     _web.send_P(200, "text/html; charset=utf-8", kPortalHtml);
+}
+
+void NotesApp::setUploadError(const char *msg) {
+    if (!msg) msg = "UPLOAD FAILED";
+    strncpy(_uploadError, msg, sizeof(_uploadError) - 1);
+    _uploadError[sizeof(_uploadError) - 1] = '\0';
+    Serial.printf("[NOTES] Upload error: %s\n", _uploadError);
+}
+
+void NotesApp::sendUploadJson(bool ok, const char *errorOrNull) {
+    String json;
+    json.reserve(128);
+    json += "{\"ok\":";
+    json += ok ? "true" : "false";
+    if (errorOrNull && errorOrNull[0]) {
+        json += ",\"error\":\"";
+        jsonEscapeAppend(json, errorOrNull);
+        json += "\"";
+    }
+    json += "}";
+    _web.send(ok ? 200 : 400, "application/json; charset=utf-8", json);
+}
+
+NotesApp::UploadKind NotesApp::sniffUploadMagic(const uint8_t *data, size_t len) const {
+    if (!data || len < 12) return UploadKind::NONE;
+    // JPEG
+    if (data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) return UploadKind::JPEG;
+    // PNG
+    if (data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G') return UploadKind::PNG;
+    // WEBP: RIFF....WEBP
+    if (data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F' &&
+        data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P') {
+        return UploadKind::NONE;
+    }
+    // HEIC/HEIF: ....ftypheic / heif / mif1
+    if (len >= 12 && data[4] == 'f' && data[5] == 't' && data[6] == 'y' && data[7] == 'p') {
+        return UploadKind::NONE;
+    }
+    return UploadKind::NONE;
 }
 
 void NotesApp::handleHttpList() {
@@ -1006,6 +1132,10 @@ void NotesApp::handleHttpAddImageUpload() {
         _uploadRgbH     = 0;
         _uploadId[0]    = '\0';
         _uploadTitle[0] = '\0';
+        _uploadError[0] = '\0';
+
+        // SoftAP must keep SdManager mounted — refresh pointer before SD writes
+        syncFromSdManager();
 
         if (_uploadFile) {
             _uploadFile.close();
@@ -1020,13 +1150,29 @@ void NotesApp::handleHttpAddImageUpload() {
         if (title.length() > 60) title = title.substring(0, 60);
         strncpy(_uploadTitle, title.c_str(), sizeof(_uploadTitle) - 1);
 
-        _uploadKind = detectUploadKind(up.filename, up.type);
-        if (_uploadKind == UploadKind::NONE) {
-            // Some phones omit type/extension — assume JPEG photo
-            _uploadKind = UploadKind::JPEG;
+        String fname = up.filename;
+        String ftype = up.type;
+        fname.toLowerCase();
+        ftype.toLowerCase();
+        if (fname.endsWith(".heic") || fname.endsWith(".heif") ||
+            ftype.indexOf("heic") >= 0 || ftype.indexOf("heif") >= 0) {
+            setUploadError("HEIC NOT SUPPORTED — USE JPG/PNG OR CAMERA");
+            return;
+        }
+        if (fname.endsWith(".webp") || ftype.indexOf("webp") >= 0) {
+            setUploadError("WEBP NOT SUPPORTED — EXPORT JPG");
+            return;
         }
 
-        // Legacy RGB565 path (optional query w/h) still accepted
+        _uploadKind = detectUploadKind(up.filename, up.type);
+        // Portal v4 always sends resized JPEG named photo.jpg; default JPEG if name empty
+        if (_uploadKind == UploadKind::NONE) {
+            if (fname.length() == 0 || fname.endsWith(".jpg") || fname.endsWith(".jpeg") ||
+                ftype.indexOf("octet-stream") >= 0) {
+                _uploadKind = UploadKind::JPEG;
+            }
+        }
+
         int w = _web.arg("w").toInt();
         int h = _web.arg("h").toInt();
         if (w > 0 && h > 0) {
@@ -1035,8 +1181,12 @@ void NotesApp::handleHttpAddImageUpload() {
             _uploadRgbH = static_cast<uint16_t>(h);
         }
 
-        if (!_fs || _uploadKind == UploadKind::NONE) {
-            Serial.println("[NOTES] Upload rejected: bad kind / no FS");
+        if (!_fs) {
+            setUploadError("NO STORAGE MOUNTED");
+            return;
+        }
+        if (_uploadKind == UploadKind::NONE) {
+            setUploadError("UNSUPPORTED IMAGE TYPE");
             return;
         }
         if (!_fs->exists(kNotesDir)) {
@@ -1045,12 +1195,13 @@ void NotesApp::handleHttpAddImageUpload() {
         if (_uploadKind == UploadKind::RGB565 &&
             (_uploadRgbW == 0 || _uploadRgbW > kMaxImgW ||
              _uploadRgbH == 0 || _uploadRgbH > kMaxImgH)) {
+            setUploadError("BAD RGB565 SIZE");
             return;
         }
 
         _uploadFile = _fs->open(kUploadTmp, FILE_WRITE);
         if (!_uploadFile) {
-            Serial.println("[NOTES] Upload temp open failed");
+            setUploadError("SD WRITE OPEN FAILED");
             return;
         }
 
@@ -1064,6 +1215,7 @@ void NotesApp::handleHttpAddImageUpload() {
             if (_uploadFile.write(reinterpret_cast<const uint8_t *>(&hdr), sizeof(hdr)) != sizeof(hdr)) {
                 _uploadFile.close();
                 _fs->remove(kUploadTmp);
+                setUploadError("SD HEADER WRITE FAILED");
                 return;
             }
             _uploadExpected = static_cast<uint32_t>(_uploadRgbW) * _uploadRgbH * 2u;
@@ -1071,8 +1223,9 @@ void NotesApp::handleHttpAddImageUpload() {
             _uploadExpected = kMaxUploadBytes;
         }
         _uploadOk = true;
-        Serial.printf("[NOTES] Upload START kind=%u file=%s\n",
-                      static_cast<unsigned>(_uploadKind), up.filename.c_str());
+        Serial.printf("[NOTES] Upload START kind=%u file=%s type=%s\n",
+                      static_cast<unsigned>(_uploadKind),
+                      up.filename.c_str(), up.type.c_str());
     } else if (up.status == UPLOAD_FILE_WRITE) {
         if (_uploadOk && _uploadFile) {
             size_t toWrite = up.currentSize;
@@ -1081,38 +1234,55 @@ void NotesApp::handleHttpAddImageUpload() {
                     toWrite = (_uploadExpected > _uploadWritten) ? (_uploadExpected - _uploadWritten) : 0;
                 }
             } else if (_uploadWritten + toWrite > kMaxUploadBytes) {
+                setUploadError("FILE TOO LARGE (MAX 512KB)");
                 _uploadOk = false;
                 toWrite = 0;
             }
             if (toWrite > 0) {
                 size_t wrote = _uploadFile.write(up.buf, toWrite);
                 _uploadWritten += wrote;
-                if (wrote != toWrite) _uploadOk = false;
+                if (wrote != toWrite) {
+                    setUploadError("SD WRITE FAILED");
+                    _uploadOk = false;
+                }
+                // Yield so SoftAP + WDT stay alive during large SD writes
+                if ((_uploadWritten & 0x3FFF) == 0) {
+                    notesFeedWatchdog();
+                }
             }
         }
     } else if (up.status == UPLOAD_FILE_END || up.status == UPLOAD_FILE_ABORTED) {
         if (_uploadFile) {
             _uploadFile.close();
         }
-        if (up.status == UPLOAD_FILE_ABORTED || !_uploadOk) {
+        if (up.status == UPLOAD_FILE_ABORTED) {
             if (_fs) _fs->remove(kUploadTmp);
             _uploadOk = false;
+            if (_uploadError[0] == '\0') setUploadError("UPLOAD ABORTED");
+            return;
+        }
+        if (!_uploadOk) {
+            if (_fs) _fs->remove(kUploadTmp);
+            if (_uploadError[0] == '\0') setUploadError("UPLOAD FAILED");
             return;
         }
         if (_uploadKind == UploadKind::RGB565 && _uploadWritten < _uploadExpected) {
             if (_fs) _fs->remove(kUploadTmp);
             _uploadOk = false;
+            setUploadError("RGB565 INCOMPLETE");
             return;
         }
         if (_uploadKind != UploadKind::RGB565 && _uploadWritten < 32) {
             if (_fs) _fs->remove(kUploadTmp);
             _uploadOk = false;
+            setUploadError("EMPTY UPLOAD");
         }
     }
 }
 
 void NotesApp::handleHttpAddImageDone() {
-    // Title may arrive as a non-file multipart field after the file stream
+    notesFeedWatchdog();
+
     if (_web.hasArg("title")) {
         String title = _web.arg("title");
         title.trim();
@@ -1128,15 +1298,69 @@ void NotesApp::handleHttpAddImageDone() {
 
     if (!_uploadOk) {
         if (_fs) _fs->remove(kUploadTmp);
-        _web.send(500, "text/plain", "IMAGE UPLOAD FAILED");
+        sendUploadJson(false, _uploadError[0] ? _uploadError : "IMAGE UPLOAD FAILED");
         return;
     }
 
+    // Sniff magic before decode — reject HEIC/WEBP that slipped past MIME
+    if (_uploadKind != UploadKind::RGB565 && _fs) {
+        File probe = _fs->open(kUploadTmp, FILE_READ);
+        if (probe) {
+            uint8_t hdr[16] = {};
+            size_t n = probe.read(hdr, sizeof(hdr));
+            probe.close();
+            UploadKind magic = sniffUploadMagic(hdr, n);
+            if (magic == UploadKind::NONE) {
+                // Distinguish known-bad containers
+                if (n >= 12 && hdr[4] == 'f' && hdr[5] == 't' && hdr[6] == 'y' && hdr[7] == 'p') {
+                    setUploadError("HEIC NOT SUPPORTED — EXPORT JPG");
+                } else if (n >= 12 && hdr[0] == 'R' && hdr[8] == 'W') {
+                    setUploadError("WEBP NOT SUPPORTED — EXPORT JPG");
+                } else if (!(hdr[0] == 0xFF && hdr[1] == 0xD8) &&
+                           !(hdr[0] == 0x89 && hdr[1] == 'P')) {
+                    setUploadError("NOT JPEG/PNG — EXPORT JPG IN CHROME");
+                }
+                if (_uploadError[0]) {
+                    _fs->remove(kUploadTmp);
+                    _uploadOk = false;
+                    sendUploadJson(false, _uploadError);
+                    return;
+                }
+            } else {
+                _uploadKind = magic;
+            }
+        }
+    }
+
+    char id[20] = {};
     if (finalizeImageUpload(_uploadTitle)) {
-        _web.send(200, "application/json", "{\"ok\":true}");
+        // Prefer reporting saved dimensions from refreshed list head
+        uint16_t w = 0, h = 0;
+        for (int i = 0; i < _noteCount; ++i) {
+            if (_notes[i].type == NoteType::IMAGE) {
+                w = _notes[i].imgW;
+                h = _notes[i].imgH;
+                strncpy(id, _notes[i].id, sizeof(id) - 1);
+                break;
+            }
+        }
+        String json = "{\"ok\":true";
+        if (w && h) {
+            json += ",\"w\":";
+            json += String(w);
+            json += ",\"h\":";
+            json += String(h);
+        }
+        if (id[0]) {
+            json += ",\"id\":\"";
+            json += id;
+            json += "\"";
+        }
+        json += "}";
+        _web.send(200, "application/json; charset=utf-8", json);
     } else {
         if (_fs) _fs->remove(kUploadTmp);
-        _web.send(500, "text/plain", "IMAGE DECODE FAILED");
+        sendUploadJson(false, _uploadError[0] ? _uploadError : "IMAGE DECODE FAILED");
     }
 }
 
@@ -1174,233 +1398,133 @@ bool NotesApp::writeRgb565Note(const char *title, const uint16_t *pixels, uint16
 }
 
 bool NotesApp::decodeJpegFileToNote(const char *srcPath, const char *title, char *outId, size_t outIdLen) {
-    if (!_fs || !srcPath) return false;
+    if (!_fs || !srcPath) {
+        setUploadError("NO FS FOR JPEG");
+        return false;
+    }
     File f = _fs->open(srcPath, FILE_READ);
-    if (!f) return false;
+    if (!f) {
+        setUploadError("JPEG TEMP OPEN FAILED");
+        return false;
+    }
     const size_t sz = f.size();
     if (sz < 32 || sz > kMaxUploadBytes) {
         f.close();
+        setUploadError(sz > kMaxUploadBytes ? "JPEG TOO LARGE (MAX 512KB)" : "JPEG TOO SMALL");
         return false;
     }
 
     uint8_t *raw = static_cast<uint8_t *>(heap_caps_malloc(sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!raw) {
         f.close();
+        setUploadError("OOM READING JPEG");
         return false;
     }
     size_t got = f.read(raw, sz);
     f.close();
+    notesFeedWatchdog();
     if (got != sz) {
         free(raw);
+        setUploadError("JPEG READ FAILED");
         return false;
     }
 
-    JPEGDEC jpeg;
-    if (jpeg.openRAM(raw, static_cast<int>(sz), jpegDrawRgb565Static) != 1) {
+    // Static decoder — avoids stack overflow that rebooted on camera JPEGs
+    if (s_jpegDec.openRAM(raw, static_cast<int>(sz), jpegDrawRgb565Static) != 1) {
         free(raw);
+        setUploadError("JPEG OPEN FAILED");
         return false;
     }
 
-    int srcW = jpeg.getWidth();
-    int srcH = jpeg.getHeight();
-    if (srcW <= 0 || srcH <= 0) {
-        jpeg.close();
+    int srcW = s_jpegDec.getWidth();
+    int srcH = s_jpegDec.getHeight();
+    if (srcW <= 0 || srcH <= 0 || srcW > 10000 || srcH > 10000) {
+        s_jpegDec.close();
         free(raw);
+        setUploadError("JPEG BAD DIMENSIONS");
         return false;
     }
 
-    int scale = 0; // 0=1/1, 1=1/2, 2=1/4, 3=1/8
+    // Always downscale hard for SoftAP path — never decode multi-MP at 1:1
+    int scale = 0;
     while (scale < 3 && ((srcW >> scale) > kMaxImgW || (srcH >> scale) > kMaxImgH)) {
         ++scale;
     }
-    int decW = srcW >> scale;
-    int decH = srcH >> scale;
-    if (decW <= 0) decW = 1;
-    if (decH <= 0) decH = 1;
-    if (decW > kMaxImgW) decW = kMaxImgW;
-    if (decH > kMaxImgH) decH = kMaxImgH;
+    // Extra safety: anything still >820 wide after scale forces another step
+    if (scale < 3 && (srcW >> scale) > 820) {
+        ++scale;
+    }
 
-    // Prefer fitting width to 410 when source is wider after scale
-    uint16_t outW = static_cast<uint16_t>(decW);
-    uint16_t outH = static_cast<uint16_t>(decH);
-    if (decW > kMaxImgW) {
+    int scaledW = srcW >> scale;
+    int scaledH = srcH >> scale;
+    if (scaledW <= 0) scaledW = 1;
+    if (scaledH <= 0) scaledH = 1;
+
+    uint16_t outW = static_cast<uint16_t>(scaledW);
+    uint16_t outH = static_cast<uint16_t>(scaledH);
+    if (scaledW > kMaxImgW) {
         outW = kMaxImgW;
-        outH = static_cast<uint16_t>(std::max(1, (decH * kMaxImgW) / decW));
+        outH = static_cast<uint16_t>(std::max(1, (scaledH * kMaxImgW) / scaledW));
         if (outH > kMaxImgH) outH = kMaxImgH;
+    } else if (scaledH > kMaxImgH) {
+        outH = kMaxImgH;
+        outW = static_cast<uint16_t>(std::max(1, (scaledW * kMaxImgH) / scaledH));
+        if (outW > kMaxImgW) outW = kMaxImgW;
     }
-
-    const size_t pixBytes = static_cast<size_t>(outW) * outH * 2u;
-    uint16_t *pixels = static_cast<uint16_t *>(heap_caps_malloc(pixBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!pixels) {
-        jpeg.close();
-        free(raw);
-        return false;
-    }
-    memset(pixels, 0, pixBytes);
-
-    jpeg.setPixelType(RGB565_BIG_ENDIAN);
 
     int opts = 0;
     if (scale == 1) opts = JPEG_SCALE_HALF;
     else if (scale == 2) opts = JPEG_SCALE_QUARTER;
     else if (scale >= 3) opts = JPEG_SCALE_EIGHTH;
 
-    // If openRAM decode size matches outW/outH, draw directly; else decode full then nn-scale.
-    const int scaledW = srcW >> scale;
-    const int scaledH = srcH >> scale;
-    bool ok = false;
-    JpegDecodeTarget tgt;
-    if (scaledW == outW && scaledH == outH) {
-        tgt.buf = pixels;
-        tgt.width = outW;
-        tgt.height = outH;
-        s_jpegTgt = &tgt;
-        ok = (jpeg.decode(0, 0, opts) == 1);
-        s_jpegTgt = nullptr;
-    } else {
-        size_t tmpBytes = static_cast<size_t>(scaledW) * scaledH * 2u;
-        uint16_t *tmp = static_cast<uint16_t *>(heap_caps_malloc(tmpBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-        if (tmp) {
-            memset(tmp, 0, tmpBytes);
-            tgt.buf = tmp;
-            tgt.width = static_cast<uint16_t>(scaledW);
-            tgt.height = static_cast<uint16_t>(scaledH);
-            s_jpegTgt = &tgt;
-            ok = (jpeg.decode(0, 0, opts) == 1);
-            s_jpegTgt = nullptr;
-            if (ok) {
-                for (int y = 0; y < outH; ++y) {
-                    int sy = (y * scaledH) / outH;
-                    for (int x = 0; x < outW; ++x) {
-                        int sx = (x * scaledW) / outW;
-                        pixels[static_cast<size_t>(y) * outW + x] =
-                            tmp[static_cast<size_t>(sy) * scaledW + sx];
-                    }
-                }
-            }
-            free(tmp);
-        }
-    }
-
-    jpeg.close();
-    free(raw);
-
-    if (!ok) {
-        free(pixels);
-        return false;
-    }
-
-    bool saved = writeRgb565Note(title, pixels, outW, outH, outId, outIdLen);
-    free(pixels);
-    Serial.printf("[NOTES] JPEG decoded %dx%d -> %ux%u saved=%d\n", srcW, srcH, outW, outH, saved ? 1 : 0);
-    return saved;
-}
-
-bool NotesApp::decodePngFileToNote(const char *srcPath, const char *title, char *outId, size_t outIdLen) {
-    if (!_fs || !srcPath) return false;
-    File f = _fs->open(srcPath, FILE_READ);
-    if (!f) return false;
-    const size_t sz = f.size();
-    if (sz < 32 || sz > kMaxUploadBytes) {
-        f.close();
-        return false;
-    }
-
-    uint8_t *raw = static_cast<uint8_t *>(heap_caps_malloc(sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!raw) {
-        f.close();
-        return false;
-    }
-    size_t got = f.read(raw, sz);
-    f.close();
-    if (got != sz) {
-        free(raw);
-        return false;
-    }
-
-    PNG png;
-    if (png.openRAM(raw, static_cast<int>(sz), pngDrawRgb565) != PNG_SUCCESS) {
-        free(raw);
-        return false;
-    }
-
-    int srcW = png.getWidth();
-    int srcH = png.getHeight();
-    if (srcW <= 0 || srcH <= 0 || srcW > 4096 || srcH > 4096) {
-        png.close();
-        free(raw);
-        return false;
-    }
-
-    // PNGdec has no MCU scale — only accept sizes that fit after optional width fit
-    uint16_t outW = static_cast<uint16_t>(srcW);
-    uint16_t outH = static_cast<uint16_t>(srcH);
-    if (srcW > kMaxImgW || srcH > kMaxImgH) {
-        // Decode full into temp then nearest-neighbor shrink (PSRAM required)
-        float scale = std::min(static_cast<float>(kMaxImgW) / srcW,
-                               static_cast<float>(kMaxImgH) / srcH);
-        outW = static_cast<uint16_t>(std::max(1, static_cast<int>(srcW * scale)));
-        outH = static_cast<uint16_t>(std::max(1, static_cast<int>(srcH * scale)));
-    }
-    if (outW > kMaxImgW || outH > kMaxImgH) {
-        png.close();
-        free(raw);
-        return false;
-    }
-
-    // Decode at native size into temp buffer when shrink needed
-    const int decW = srcW;
-    const int decH = srcH;
-    if (decW > 2048 || decH > 2048) {
-        // Refuse huge PNG that would blow PSRAM before shrink
-        png.close();
-        free(raw);
-        return false;
-    }
-
-    size_t decBytes = static_cast<size_t>(decW) * decH * 2u;
+    // Decode into one buffer only (match MCU scale size); nn-shrink afterward if needed
+    const size_t decBytes = static_cast<size_t>(scaledW) * static_cast<size_t>(scaledH) * 2u;
     uint16_t *decoded = static_cast<uint16_t *>(heap_caps_malloc(decBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!decoded) {
-        png.close();
+        s_jpegDec.close();
         free(raw);
+        setUploadError("OOM DECODE BUFFER");
         return false;
     }
     memset(decoded, 0, decBytes);
 
-    PngDecodeTarget tgt;
+    s_jpegDec.setPixelType(RGB565_BIG_ENDIAN);
+    JpegDecodeTarget tgt;
     tgt.buf = decoded;
-    tgt.width = decW;
-    tgt.height = decH;
-    tgt.ok = true;
-    tgt.png = &png;
-    s_pngTgt = &tgt;
-
-    int rc = png.decode(nullptr, 0);
-    s_pngTgt = nullptr;
-    png.close();
+    tgt.width = static_cast<uint16_t>(scaledW);
+    tgt.height = static_cast<uint16_t>(scaledH);
+    s_jpegTgt = &tgt;
+    notesFeedWatchdog();
+    const bool ok = (s_jpegDec.decode(0, 0, opts) == 1);
+    s_jpegTgt = nullptr;
+    s_jpegDec.close();
     free(raw);
+    notesFeedWatchdog();
 
-    if (rc != PNG_SUCCESS || !tgt.ok) {
+    if (!ok) {
         free(decoded);
+        setUploadError("JPEG DECODE FAILED");
         return false;
     }
 
     uint16_t *pixels = decoded;
     uint16_t *scaled = nullptr;
-    if (outW != static_cast<uint16_t>(decW) || outH != static_cast<uint16_t>(decH)) {
-        size_t outBytes = static_cast<size_t>(outW) * outH * 2u;
+    if (outW != static_cast<uint16_t>(scaledW) || outH != static_cast<uint16_t>(scaledH)) {
+        const size_t outBytes = static_cast<size_t>(outW) * outH * 2u;
         scaled = static_cast<uint16_t *>(heap_caps_malloc(outBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         if (!scaled) {
             free(decoded);
+            setUploadError("OOM SCALE BUFFER");
             return false;
         }
         for (int y = 0; y < outH; ++y) {
-            int sy = (y * decH) / outH;
+            int sy = (y * scaledH) / outH;
+            const uint16_t *srcRow = decoded + static_cast<size_t>(sy) * scaledW;
+            uint16_t *dstRow = scaled + static_cast<size_t>(y) * outW;
             for (int x = 0; x < outW; ++x) {
-                int sx = (x * decW) / outW;
-                scaled[static_cast<size_t>(y) * outW + x] =
-                    decoded[static_cast<size_t>(sy) * decW + sx];
+                dstRow[x] = srcRow[(x * scaledW) / outW];
             }
+            if ((y & 0x1F) == 0) notesFeedWatchdog();
         }
         pixels = scaled;
         free(decoded);
@@ -1408,12 +1532,105 @@ bool NotesApp::decodePngFileToNote(const char *srcPath, const char *title, char 
 
     bool saved = writeRgb565Note(title, pixels, outW, outH, outId, outIdLen);
     free(pixels);
-    Serial.printf("[NOTES] PNG decoded %dx%d -> %ux%u saved=%d\n", srcW, srcH, outW, outH, saved ? 1 : 0);
+    if (!saved) setUploadError("SD SAVE FAILED");
+    Serial.printf("[NOTES] JPEG decoded %dx%d scale=%d -> %ux%u saved=%d\n",
+                  srcW, srcH, scale, outW, outH, saved ? 1 : 0);
+    return saved;
+}
+
+bool NotesApp::decodePngFileToNote(const char *srcPath, const char *title, char *outId, size_t outIdLen) {
+    if (!_fs || !srcPath) {
+        setUploadError("NO FS FOR PNG");
+        return false;
+    }
+    File f = _fs->open(srcPath, FILE_READ);
+    if (!f) {
+        setUploadError("PNG TEMP OPEN FAILED");
+        return false;
+    }
+    const size_t sz = f.size();
+    if (sz < 32 || sz > kMaxUploadBytes) {
+        f.close();
+        setUploadError(sz > kMaxUploadBytes ? "PNG TOO LARGE (MAX 512KB)" : "PNG TOO SMALL");
+        return false;
+    }
+
+    uint8_t *raw = static_cast<uint8_t *>(heap_caps_malloc(sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!raw) {
+        f.close();
+        setUploadError("OOM READING PNG");
+        return false;
+    }
+    size_t got = f.read(raw, sz);
+    f.close();
+    notesFeedWatchdog();
+    if (got != sz) {
+        free(raw);
+        setUploadError("PNG READ FAILED");
+        return false;
+    }
+
+    if (s_pngDec.openRAM(raw, static_cast<int>(sz), pngDrawRgb565) != PNG_SUCCESS) {
+        free(raw);
+        setUploadError("PNG OPEN FAILED");
+        return false;
+    }
+
+    int srcW = s_pngDec.getWidth();
+    int srcH = s_pngDec.getHeight();
+    // PNG has no MCU scale — refuse anything that needs a huge decode buffer
+    if (srcW <= 0 || srcH <= 0 || srcW > kMaxImgW || srcH > kMaxImgH) {
+        s_pngDec.close();
+        free(raw);
+        setUploadError("PNG TOO BIG — USE JPG (MAX 410x1200)");
+        return false;
+    }
+
+    const uint16_t outW = static_cast<uint16_t>(srcW);
+    const uint16_t outH = static_cast<uint16_t>(srcH);
+    const size_t decBytes = static_cast<size_t>(outW) * outH * 2u;
+    uint16_t *decoded = static_cast<uint16_t *>(heap_caps_malloc(decBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!decoded) {
+        s_pngDec.close();
+        free(raw);
+        setUploadError("OOM PNG BUFFER");
+        return false;
+    }
+    memset(decoded, 0, decBytes);
+
+    PngDecodeTarget tgt;
+    tgt.buf = decoded;
+    tgt.width = outW;
+    tgt.height = outH;
+    tgt.ok = true;
+    tgt.png = &s_pngDec;
+    s_pngTgt = &tgt;
+    notesFeedWatchdog();
+    int rc = s_pngDec.decode(nullptr, 0);
+    s_pngTgt = nullptr;
+    s_pngDec.close();
+    free(raw);
+    notesFeedWatchdog();
+
+    if (rc != PNG_SUCCESS || !tgt.ok) {
+        free(decoded);
+        setUploadError("PNG DECODE FAILED");
+        return false;
+    }
+
+    bool saved = writeRgb565Note(title, decoded, outW, outH, outId, outIdLen);
+    free(decoded);
+    if (!saved) setUploadError("SD SAVE FAILED");
+    Serial.printf("[NOTES] PNG decoded %dx%d saved=%d\n", srcW, srcH, saved ? 1 : 0);
     return saved;
 }
 
 bool NotesApp::finalizeImageUpload(const char *title) {
-    if (!_fs || !_uploadOk) return false;
+    syncFromSdManager();
+    if (!_fs || !_uploadOk) {
+        if (_uploadError[0] == '\0') setUploadError("UPLOAD NOT READY");
+        return false;
+    }
 
     bool saved = false;
     char id[20] = {};
@@ -1470,12 +1687,16 @@ bool NotesApp::finalizeImageUpload(const char *title) {
         }
         strncpy(id, _uploadId, sizeof(id) - 1);
     } else if (_uploadKind == UploadKind::JPEG) {
+        notesFeedWatchdog();
         saved = decodeJpegFileToNote(kUploadTmp, title, id, sizeof(id));
     } else if (_uploadKind == UploadKind::PNG) {
+        notesFeedWatchdog();
         saved = decodePngFileToNote(kUploadTmp, title, id, sizeof(id));
+    } else {
+        setUploadError("UNKNOWN UPLOAD KIND");
     }
 
-    if (_fs->exists(kUploadTmp)) {
+    if (_fs && _fs->exists(kUploadTmp)) {
         _fs->remove(kUploadTmp);
     }
 
@@ -1483,6 +1704,8 @@ bool NotesApp::finalizeImageUpload(const char *title) {
         SdManager::instance().markNotesChanged();
         refreshList();
         Serial.printf("[NOTES] Photo note saved id=%s\n", id);
+    } else if (_uploadError[0] == '\0') {
+        setUploadError("IMAGE DECODE FAILED");
     }
     _uploadOk = false;
     _uploadKind = UploadKind::NONE;
@@ -2157,7 +2380,7 @@ void NotesApp::renderPortal(Canvas &c, const ColorTheme &theme) {
     c.drawTextRight(372, 198, "OPEN", 2, mid, 1);
 
     c.drawText(38, 232, "URL", 2, dim, 1);
-    c.drawTextRight(372, 232, "192.168.4.1/?v=3", 2, pri, 1);
+    c.drawTextRight(372, 232, "192.168.4.1/?v=4", 2, pri, 1);
 
     char cliBuf[16];
     snprintf(cliBuf, sizeof(cliBuf), "%d", WiFi.softAPgetStationNum());

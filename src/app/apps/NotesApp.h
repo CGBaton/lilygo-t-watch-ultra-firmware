@@ -133,6 +133,9 @@ private:
     bool decodePngFileToNote(const char *srcPath, const char *title, char *outId, size_t outIdLen);
     bool writeRgb565Note(const char *title, const uint16_t *pixels, uint16_t w, uint16_t h,
                          char *outId, size_t outIdLen);
+    void setUploadError(const char *msg);
+    void sendUploadJson(bool ok, const char *errorOrNull);
+    UploadKind sniffUploadMagic(const uint8_t *data, size_t len) const;
     void resetImageViewTransform();
     void clampImagePan();
     void applyImageZoomAt(float newZoom, float focusX, float focusY);
@@ -236,4 +239,5 @@ private:
     uint16_t _uploadRgbW     = 0;
     uint16_t _uploadRgbH     = 0;
     char _uploadTitle[64]    = {};
+    char _uploadError[96]    = {};
 };
