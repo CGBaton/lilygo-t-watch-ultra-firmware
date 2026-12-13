@@ -625,6 +625,14 @@ bool HardwareManager::pollTouch(TouchEvent &outEvent) {
         clampTouch(txs[0], tys[0]);
         if (touched >= 2) {
             clampTouch(txs[1], tys[1]);
+            // CST92xx often reports a ghost 2nd point next to finger 1 during
+            // single-finger drags. Treat near-coincident points as one finger so
+            // image pan is not stolen by the pinch path.
+            const int gdx = abs(static_cast<int>(txs[1]) - static_cast<int>(txs[0]));
+            const int gdy = abs(static_cast<int>(tys[1]) - static_cast<int>(tys[0]));
+            if ((gdx + gdy) < 48) {
+                touched = 1;
+            }
         }
 
         const int16_t tx = txs[0];

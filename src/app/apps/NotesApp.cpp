@@ -763,15 +763,16 @@ void NotesApp::resetImageViewTransform() {
     _imgZoom           = 1.0f;
     _imgPanX           = 0.0f;
     _imgPanY           = 0.0f;
-    _imgDragLastX      = -1;
-    _imgDragLastY      = -1;
+    _imgDragActive     = false;
+    _imgPanAtDownX     = 0.0f;
+    _imgPanAtDownY     = 0.0f;
+    _imgDownX          = 0;
+    _imgDownY          = 0;
     _imgPinching       = false;
     _imgPinchPrevDist  = 0.0f;
     _imgPinchPrevMidX  = 0.0f;
     _imgPinchPrevMidY  = 0.0f;
     _imgDidPanZoom     = false;
-    _imgGestureStartX  = 0;
-    _imgGestureStartY  = 0;
     _imgShowHud        = true;
 }
 
@@ -1794,6 +1795,9 @@ void NotesApp::onExit(HardwareManager &hw) {
 }
 
 void NotesApp::update(HardwareManager &hw) {
+    // Keep drag-only armed for the whole image-viewer stay (not only after a touch)
+    hw.setTouchDragOnly(_view == View::VIEW_IMAGE && !_confirmDelete);
+
     SdManager &sd = SdManager::instance();
 
     // Radio apps / idle sleep may have released the shared SD bus under us.
@@ -2063,8 +2067,11 @@ bool NotesApp::handleTextViewerTouch(const TouchEvent &ev) {
 }
 
 bool NotesApp::handleImageViewerTouch(const TouchEvent &ev, HardwareManager &hw) {
-    (void)hw;
-    auto exitViewer = [this]() {
+    // Ensure drag-only is on for this gesture stream (pollTouch reads it next frame)
+    hw.setTouchDragOnly(true);
+
+    auto exitViewer = [this, &hw]() {
+        hw.setTouchDragOnly(false);
         closeActiveNote();
         _view  = View::LIST;
         _dirty = true;
@@ -2073,39 +2080,62 @@ bool NotesApp::handleImageViewerTouch(const TouchEvent &ev, HardwareManager &hw)
     auto contentScrollable = [this]() {
         const float dispW = static_cast<float>(_imgW) * _imgZoom;
         const float dispH = static_cast<float>(_imgH) * _imgZoom;
-        return (dispW > BoardConfig::SCREEN_WIDTH + 1.0f) ||
-               (dispH > BoardConfig::SCREEN_HEIGHT + 1.0f);
+        return (dispW > BoardConfig::SCREEN_WIDTH + 0.5f) ||
+               (dispH > BoardConfig::SCREEN_HEIGHT + 0.5f);
+    };
+
+    // Real two-finger pinch needs separated contact points (filters CST92xx ghosts)
+    auto isRealPinch = [](const TouchEvent &e) {
+        if (e.fingers < 2) return false;
+        const int pdx = abs(static_cast<int>(e.x2) - static_cast<int>(e.x));
+        const int pdy = abs(static_cast<int>(e.y2) - static_cast<int>(e.y));
+        return (pdx + pdy) >= 48;
+    };
+
+    auto beginOneFingerPan = [this](int16_t x, int16_t y) {
+        _imgDragActive = true;
+        _imgPanAtDownX = _imgPanX;
+        _imgPanAtDownY = _imgPanY;
+        _imgDownX = x;
+        _imgDownY = y;
+        _imgPinching = false;
+    };
+
+    auto applyOneFingerPanTo = [this](int16_t x, int16_t y) {
+        // Absolute pan from finger-down — survives skipped DRAG samples
+        _imgPanX = _imgPanAtDownX - static_cast<float>(x - _imgDownX);
+        _imgPanY = _imgPanAtDownY - static_cast<float>(y - _imgDownY);
+        clampImagePan();
+        const int adx = abs(x - _imgDownX);
+        const int ady = abs(y - _imgDownY);
+        if (adx + ady > 3) _imgDidPanZoom = true;
+        _dirty = true;
     };
 
     if (ev.type == GestureType::DRAG) {
-        if (ev.fingers >= 2) {
+        if (isRealPinch(ev)) {
             const float dx = static_cast<float>(ev.x2 - ev.x);
             const float dy = static_cast<float>(ev.y2 - ev.y);
             const float dist = std::max(16.0f, sqrtf(dx * dx + dy * dy));
             const float midX = (ev.x + ev.x2) * 0.5f;
             const float midY = (ev.y + ev.y2) * 0.5f;
 
-            _imgDragLastX = -1;
-            _imgDragLastY = -1;
+            _imgDragActive = false;
 
             if (!_imgPinching) {
                 _imgPinching = true;
                 _imgPinchPrevDist = dist;
                 _imgPinchPrevMidX = midX;
                 _imgPinchPrevMidY = midY;
-                _imgGestureStartX = ev.startX;
-                _imgGestureStartY = ev.startY;
                 return true;
             }
 
-            // Relative pinch: out = zoom in, in = zoom out, around current midpoint
             const float factor = dist / _imgPinchPrevDist;
-            if (factor > 0.01f && (factor < 0.98f || factor > 1.02f)) {
+            if (factor > 0.01f && (factor < 0.985f || factor > 1.015f)) {
                 applyImageZoomAt(_imgZoom * factor, midX, midY);
                 _imgDidPanZoom = true;
                 _dirty = true;
             }
-            // Two-finger pan follows midpoint
             const float mdx = midX - _imgPinchPrevMidX;
             const float mdy = midY - _imgPinchPrevMidY;
             if (fabsf(mdx) > 0.5f || fabsf(mdy) > 0.5f) {
@@ -2121,37 +2151,24 @@ bool NotesApp::handleImageViewerTouch(const TouchEvent &ev, HardwareManager &hw)
             return true;
         }
 
-        // One-finger pan (tall page scroll + free pan when zoomed)
+        // One-finger pan (also ghost "2-finger" with coincident points)
         if (_imgPinching) {
-            _imgPinching = false;
-            _imgDragLastX = ev.x;
-            _imgDragLastY = ev.y;
+            // Transition 2→1 finger: start a fresh one-finger pan here
+            beginOneFingerPan(ev.x, ev.y);
+            applyOneFingerPanTo(ev.x, ev.y);
             return true;
         }
-        if (_imgDragLastX < 0) {
-            _imgDragLastX = ev.x;
-            _imgDragLastY = ev.y;
-            _imgGestureStartX = ev.startX;
-            _imgGestureStartY = ev.startY;
+        if (!_imgDragActive) {
+            // Anchor to gesture start so early missed samples still pan correctly
+            beginOneFingerPan(ev.startX, ev.startY);
+            applyOneFingerPanTo(ev.x, ev.y);
             return true;
         }
-        const int dx = ev.x - _imgDragLastX;
-        const int dy = ev.y - _imgDragLastY;
-        _imgDragLastX = ev.x;
-        _imgDragLastY = ev.y;
-        if (dx != 0 || dy != 0) {
-            // Finger moves content with the drag (natural document scroll)
-            _imgPanX -= static_cast<float>(dx);
-            _imgPanY -= static_cast<float>(dy);
-            clampImagePan();
-            if (abs(dx) + abs(dy) > 2) _imgDidPanZoom = true;
-            _dirty = true;
-        }
+        applyOneFingerPanTo(ev.x, ev.y);
         return true;
     }
 
     if (ev.type == GestureType::RELEASE) {
-        // Left-edge horizontal flick exits — only when not panning content
         const int dx = ev.x - ev.startX;
         const int dy = ev.y - ev.startY;
         const bool edgeStart = ev.startX < 40;
@@ -2160,41 +2177,36 @@ bool NotesApp::handleImageViewerTouch(const TouchEvent &ev, HardwareManager &hw)
             exitViewer();
             return true;
         }
-        // At 1x with no scrollable overflow, full-width swipe-right can exit
         if (_imgZoom <= 1.05f && !contentScrollable() &&
             dx >= 80 && abs(dx) > (abs(dy) * 5) / 4 && !_imgDidPanZoom) {
             exitViewer();
             return true;
         }
-        _imgPinching  = false;
-        _imgDragLastX = -1;
-        _imgDragLastY = -1;
+        _imgPinching   = false;
+        _imgDragActive = false;
         return true;
     }
 
-    // Legacy swipe events (if drag-only briefly off): never exit on vertical;
-    // treat as pan continuation, exit only on clean right edge swipe at 1x
-    if (ev.type == GestureType::SWIPE_RIGHT) {
-        if (ev.startX < 40 && _imgZoom <= 1.05f && !_imgDidPanZoom) {
+    // If swipe still arrives (drag-only lag): convert to pan, never exit on vertical
+    if (ev.type == GestureType::SWIPE_UP || ev.type == GestureType::SWIPE_DOWN ||
+        ev.type == GestureType::SWIPE_LEFT || ev.type == GestureType::SWIPE_RIGHT) {
+        if (ev.type == GestureType::SWIPE_RIGHT &&
+            ev.startX < 40 && _imgZoom <= 1.05f && !_imgDidPanZoom) {
             exitViewer();
             return true;
         }
-        _imgPanX -= 80.0f;
-        clampImagePan();
-        _dirty = true;
-        return true;
-    }
-    if (ev.type == GestureType::SWIPE_LEFT ||
-        ev.type == GestureType::SWIPE_UP ||
-        ev.type == GestureType::SWIPE_DOWN) {
-        // Absorb — vertical scroll must not exit
+        // Apply as a pan nudge from start→end
+        if (!_imgDragActive) {
+            beginOneFingerPan(ev.startX, ev.startY);
+        }
+        applyOneFingerPanTo(ev.x, ev.y);
+        _imgDragActive = false;
         return true;
     }
     if (ev.type != GestureType::TAP) return true;
 
-    _imgDragLastX = -1;
-    _imgDragLastY = -1;
-    _imgPinching  = false;
+    _imgDragActive = false;
+    _imgPinching   = false;
 
     if (_imgDidPanZoom) {
         _imgDidPanZoom = false;
@@ -2564,38 +2576,45 @@ void NotesApp::renderImageViewer(Canvas &c, const ColorTheme &theme) {
     c.clear(0x0000);
 
     if (_imgBuf && _imgW > 0 && _imgH > 0) {
-        // Fast path: 1x unzoomed, image fits or scrolls vertically only
-        if (_imgZoom <= 1.001f && _imgW <= c.width()) {
-            int dstX = (c.width() > _imgW) ? ((c.width() - _imgW) / 2) : 0;
-            int srcY0 = static_cast<int>(_imgPanY + 0.5f);
-            int dstY0 = 0;
-            if (_imgH <= c.height()) {
-                dstY0 = (c.height() - _imgH) / 2;
-                srcY0 = 0;
+        // Always honor panX/panY (old 1x fast-path forced srcY0=0 when image fit → pan felt dead)
+        const int scrW = c.width();
+        const int scrH = c.height();
+        const float z = (_imgZoom < 0.01f) ? 1.0f : _imgZoom;
+        const float invZ = 1.0f / z;
+        const float dispW = static_cast<float>(_imgW) * z;
+        const float dispH = static_cast<float>(_imgH) * z;
+
+        // Letterbox offset when content smaller than screen (centered, pan stays 0 via clamp)
+        float originX = _imgPanX;
+        float originY = _imgPanY;
+        if (dispW < static_cast<float>(scrW)) {
+            originX = -0.5f * (static_cast<float>(scrW) - dispW);
+        }
+        if (dispH < static_cast<float>(scrH)) {
+            originY = -0.5f * (static_cast<float>(scrH) - dispH);
+        }
+
+        uint16_t row[410];
+        for (int y = 0; y < scrH; ++y) {
+            const float srcYf = (originY + static_cast<float>(y)) * invZ;
+            const int srcY = static_cast<int>(srcYf);
+            if (srcY < 0 || srcY >= _imgH) {
+                memset(row, 0, sizeof(uint16_t) * static_cast<size_t>(scrW));
+                c.blitRgb565Row(0, y, row, scrW);
+                continue;
             }
-            int rowsToDraw = (_imgH < c.height()) ? _imgH : c.height();
-            for (int y = 0; y < rowsToDraw; ++y) {
-                int srcY = srcY0 + y;
-                if (srcY < 0 || srcY >= _imgH) continue;
-                c.blitRgb565Row(dstX, dstY0 + y, _imgBuf + static_cast<size_t>(srcY) * _imgW, _imgW);
-            }
-        } else {
-            // Nearest-neighbor zoom/pan into a scratch row
-            uint16_t row[410];
-            const int scrW = c.width();
-            const int scrH = c.height();
-            const float invZ = 1.0f / _imgZoom;
-            for (int y = 0; y < scrH; ++y) {
-                const float srcYf = (_imgPanY + static_cast<float>(y)) * invZ;
-                const int srcY = static_cast<int>(srcYf);
-                if (srcY < 0 || srcY >= _imgH) {
-                    memset(row, 0, sizeof(row));
-                    c.blitRgb565Row(0, y, row, scrW);
-                    continue;
-                }
-                const uint16_t *srcRow = _imgBuf + static_cast<size_t>(srcY) * _imgW;
+            const uint16_t *srcRow = _imgBuf + static_cast<size_t>(srcY) * _imgW;
+            if (z <= 1.001f && originX >= 0.0f &&
+                static_cast<int>(originX + 0.5f) == 0 && _imgW <= scrW &&
+                fabsf(originX - static_cast<float>(static_cast<int>(originX))) < 0.01f) {
+                // Integer 1x blit when fully pixel-aligned
+                const int dstX = (scrW > _imgW) ? ((scrW - _imgW) / 2) : 0;
+                memset(row, 0, sizeof(uint16_t) * static_cast<size_t>(scrW));
+                memcpy(row + dstX, srcRow, static_cast<size_t>(_imgW) * 2u);
+                c.blitRgb565Row(0, y, row, scrW);
+            } else {
                 for (int x = 0; x < scrW; ++x) {
-                    const int srcX = static_cast<int>((_imgPanX + static_cast<float>(x)) * invZ);
+                    const int srcX = static_cast<int>((originX + static_cast<float>(x)) * invZ);
                     row[x] = (srcX >= 0 && srcX < _imgW) ? srcRow[srcX] : 0;
                 }
                 c.blitRgb565Row(0, y, row, scrW);
