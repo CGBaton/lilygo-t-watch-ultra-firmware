@@ -80,35 +80,40 @@ static const char *kKbSym[3][11] = {
     {"×","÷","±","√","π","°","<",">",".",",","_"}
 };
 
-// Minimalist CGB-styled Captive Portal HTML stored in flash (PROGMEM).
-// NOTE: avoid CSS clip-path on cards that contain <input type=file> — mobile
-// WebKit hit-testing often makes "Choose file" appear dead inside clipped parents.
+// SoftAP portal HTML v3 (PROGMEM). Captive WebViews (Xiaomi/MIUI etc.) often
+// block <input type=file> entirely — show Chrome/intent escape + native visible
+// Gallery/Camera inputs (no opacity:0 overlays, no clip-path/transform ancestors).
 static const char kPortalHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>CGB NOTES</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate">
+<meta http-equiv="Pragma" content="no-cache">
+<title>CGB NOTES v3</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 body{background:#000;color:#fff;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;padding:18px 14px 40px;max-width:520px;margin:0 auto;letter-spacing:.03em}
-.hdr{display:flex;flex-direction:column;align-items:center;padding:8px 0 18px;border-bottom:1px solid #333;margin-bottom:18px}
+.hdr{display:flex;flex-direction:column;align-items:center;padding:8px 0 18px;border-bottom:1px solid #333;margin-bottom:14px}
 .logo{width:210px;height:auto;display:block;margin-bottom:10px}
 .sub{font-size:11px;color:#999;letter-spacing:.18em;text-transform:uppercase}
-.hint{font-size:11px;color:#888;line-height:1.45;margin:0 0 14px;border:1px solid #333;padding:10px 12px}
+.banner{display:none;border:2px solid #fff;background:#111;padding:14px;margin:0 0 16px;font-size:13px;line-height:1.5}
+.banner.on{display:block}
+.banner b{display:block;margin-bottom:8px;letter-spacing:.12em;text-transform:uppercase}
+.banner a,.banner button.link{display:block;width:100%;margin:8px 0 0;padding:14px;background:#fff;color:#000;border:0;font:inherit;font-weight:700;letter-spacing:.1em;text-transform:uppercase;text-align:center;text-decoration:none;cursor:pointer}
+.hint{font-size:11px;color:#aaa;line-height:1.5;margin:0 0 14px;border:1px solid #444;padding:10px 12px}
 .hint a{color:#fff}
 .stat{display:flex;justify-content:space-between;align-items:center;border:1px solid #444;padding:10px 12px;margin-bottom:16px;font-size:12px}
 .card{border:1px solid #fff;padding:14px;margin-bottom:16px;background:#000}
 h2{font-size:13px;letter-spacing:.14em;margin-bottom:12px;text-transform:uppercase;border-bottom:1px solid #2a2a2a;padding-bottom:7px}
-label{display:block;font-size:11px;color:#aaa;margin:8px 0 4px;text-transform:uppercase;letter-spacing:.1em}
+label{display:block;font-size:11px;color:#aaa;margin:10px 0 6px;text-transform:uppercase;letter-spacing:.1em}
 input[type=text],textarea{width:100%;background:#000;color:#fff;border:1px solid #666;padding:10px;font-family:inherit;font-size:16px;outline:none}
 input[type=text]:focus,textarea:focus{border-color:#fff}
 textarea{min-height:110px;resize:vertical}
+input[type=file]{display:block;width:100%;margin:0 0 10px;padding:12px 10px;background:#111;color:#fff;border:1px solid #fff;font-family:inherit;font-size:16px;line-height:1.4;-webkit-appearance:none;appearance:none}
 .btn{display:block;width:100%;margin-top:12px;background:#fff;color:#000;border:1px solid #fff;padding:14px;font-family:inherit;font-size:13px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;cursor:pointer;text-align:center;-webkit-appearance:none;appearance:none}
 .btn:active{background:#ccc}
 .btn:disabled{opacity:.45;cursor:default}
-.filebtn{position:relative;overflow:hidden;background:#000;color:#fff;border:1px solid #fff}
-.filebtn input{position:absolute;left:0;top:0;width:100%;height:100%;opacity:0;font-size:24px;cursor:pointer}
 .btn-del{width:auto;margin:0;padding:6px 10px;font-size:11px;background:#000;color:#fff;border:1px solid #fff}
 .btn-del:active{background:#fff;color:#000}
 .msg{margin-top:8px;font-size:12px;color:#ccc;min-height:16px}
@@ -118,7 +123,8 @@ textarea{min-height:110px;resize:vertical}
 .ttl{font-size:13px;word-break:break-word;vertical-align:middle}
 .sz{font-size:11px;color:#888;margin-top:3px}
 .prev{width:100%;max-height:220px;object-fit:contain;border:1px solid #333;margin-top:8px;display:none;background:#000}
-.fname{font-size:12px;color:#aaa;margin-top:8px;min-height:16px;word-break:break-all}
+.fname{font-size:12px;color:#aaa;margin-top:4px;min-height:16px;word-break:break-all}
+.ver{font-size:10px;color:#555;text-align:center;margin-top:8px}
 </style>
 </head>
 <body>
@@ -131,7 +137,18 @@ textarea{min-height:110px;resize:vertical}
   <div class="sub">CHEAT SHEETS PORTAL</div>
 </div>
 
-<div class="hint">PHOTO TIP: if Choose Photo does nothing, open <a href="http://192.168.4.1/">http://192.168.4.1</a> in Chrome/Safari (not the captive login sheet). JPEG/PNG → SD note.</div>
+<div id="capBanner" class="banner">
+  <b>PHOTO PICKER BLOCKED HERE</b>
+  Xiaomi / Android captive login pages cannot open Gallery. Open this page in Chrome, then pick a photo.
+  <a id="aChrome" href="intent://192.168.4.1/?v=3#Intent;scheme=http;package=com.android.chrome;end">OPEN IN CHROME</a>
+  <a id="aBrowser" href="http://192.168.4.1/?v=3">OPEN http://192.168.4.1/?v=3</a>
+  <button type="button" class="link" id="btnOpenWin">TRY WINDOW.OPEN</button>
+</div>
+
+<div class="hint" id="hintBox">
+  For photos: use <b>Chrome</b> (not the Wi‑Fi login sheet). URL: <a href="http://192.168.4.1/?v=3">http://192.168.4.1/?v=3</a>
+  · Xiaomi: Settings → Wi‑Fi → CGB-WATCH → leave network as-is → open Chrome → paste URL.
+</div>
 
 <div class="stat">
   <span id="stStore">STORAGE: ...</span>
@@ -152,14 +169,18 @@ textarea{min-height:110px;resize:vertical}
   <h2>+ ADD PHOTO NOTE</h2>
   <label for="iTitle">TITLE (RU / EN)</label>
   <input id="iTitle" type="text" maxlength="56" placeholder="Таблица / Фото" autocomplete="off">
-  <label>PHOTO (JPEG / PNG)</label>
-  <label class="btn filebtn" id="pickLbl">CHOOSE PHOTO
-    <input id="iFile" type="file" accept="image/jpeg,image/png,image/*,.jpg,.jpeg,.png" capture="environment">
-  </label>
+
+  <label for="iGallery">GALLERY (NO CAMERA FORCE)</label>
+  <input id="iGallery" type="file" accept="image/*" name="gallery">
+
+  <label for="iCamera">CAMERA (OPTIONAL)</label>
+  <input id="iCamera" type="file" accept="image/*" capture="environment" name="camera">
+
   <div class="fname" id="iName">NO FILE SELECTED</div>
   <img id="iPrev" class="prev" alt="">
   <button type="button" class="btn" id="btnImg" onclick="uploadImg()">UPLOAD PHOTO</button>
   <div class="msg" id="mImg"></div>
+  <div class="ver">PORTAL HTML v3 · FILE INPUT NATIVE</div>
 </div>
 
 <div class="card">
@@ -168,12 +189,59 @@ textarea{min-height:110px;resize:vertical}
 </div>
 
 <script>
+const PORTAL_URL='http://192.168.4.1/?v=3';
+const CHROME_INTENT='intent://192.168.4.1/?v=3#Intent;scheme=http;package=com.android.chrome;end';
 const $=id=>document.getElementById(id);
 function esc(s){return (s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
 
+let activeFile=null;
+let pickArmedAt=0;
+let pickSawChange=false;
+
+function likelyCaptive(){
+  const ua=navigator.userAgent||'';
+  // MIUI / Huawei / generic captive login WebViews often lack normal chrome
+  if(/CaptiveNetworkSupport|ConnectivityCheck|PortalPage|Xiaomi|MiuiBrowser|HeyTapBrowser/i.test(ua)) return true;
+  if(!window.chrome && /Android/i.test(ua) && !/Chrome\/\d+/i.test(ua)) return true;
+  // Android WebView marker without Chrome brand
+  if(/; wv\)/i.test(ua)) return true;
+  return false;
+}
+
+function showCaptiveBanner(reason){
+  const b=$('capBanner');
+  b.className='banner on';
+  if(reason) $('mImg').textContent=reason;
+}
+
+function openInChrome(){
+  // 1) Chrome intent (Android)
+  try{ location.href=CHROME_INTENT; }catch(e){}
+  // 2) googlechrome scheme
+  setTimeout(function(){
+    try{ location.href='googlechrome://navigate?url='+encodeURIComponent(PORTAL_URL); }catch(e){}
+  },250);
+  // 3) plain URL / window
+  setTimeout(function(){
+    try{ window.open(PORTAL_URL,'_blank'); }catch(e){}
+    try{ location.href=PORTAL_URL; }catch(e){}
+  },600);
+}
+
+$('aChrome').href=CHROME_INTENT;
+$('aBrowser').href=PORTAL_URL;
+$('btnOpenWin').onclick=function(){
+  try{ window.open(PORTAL_URL,'_blank'); }catch(e){}
+  openInChrome();
+};
+
+if(likelyCaptive()){
+  showCaptiveBanner('OPEN IN CHROME — CAPTIVE PAGE CANNOT PICK PHOTOS');
+}
+
 async function loadList(){
   try{
-    const r=await fetch('/api/list');
+    const r=await fetch('/api/list?v=3');
     const d=await r.json();
     $('stStore').textContent='STORAGE: '+(d.storage==='SD'?'SD CARD':'INTERNAL FLASH');
     $('stFree').textContent=d.freeMB.toFixed(1)+' / '+d.totalMB.toFixed(1)+' MB FREE';
@@ -205,32 +273,61 @@ async function saveText(){
   $('btnText').disabled=false;
 }
 
-function onFilePicked(){
-  const f=$('iFile').files&&$('iFile').files[0];
+function onFilePicked(ev){
+  pickSawChange=true;
+  const inp=ev&&ev.target?ev.target:null;
+  const f=inp&&inp.files&&inp.files[0];
   if(!f){
+    activeFile=null;
     $('iName').textContent='NO FILE SELECTED';
     $('iPrev').style.display='none';
     $('iPrev').removeAttribute('src');
     return;
   }
+  activeFile=f;
+  // Keep both inputs in sync visually: clear the other
+  if(inp&&inp.id==='iGallery'){ try{$('iCamera').value='';}catch(e){} }
+  if(inp&&inp.id==='iCamera'){ try{$('iGallery').value='';}catch(e){} }
   $('iName').textContent=f.name+' ('+Math.round(f.size/1024)+' KB)';
-  if(!$('iTitle').value.trim()){$('iTitle').value=f.name.replace(/\.[^.]+$/,'').slice(0,48);}
+  if(!$('iTitle').value.trim()){$('iTitle').value=(f.name||'photo').replace(/\.[^.]+$/,'').slice(0,48);}
   try{
     const u=URL.createObjectURL(f);
-    $('iPrev').onload=()=>{try{URL.revokeObjectURL(u);}catch(e){}};
+    $('iPrev').onload=function(){try{URL.revokeObjectURL(u);}catch(e){}};
     $('iPrev').src=u;$('iPrev').style.display='block';
   }catch(e){$('iPrev').style.display='none';}
+  $('mImg').textContent='READY TO UPLOAD';
 }
 
-$('iFile').addEventListener('change',onFilePicked);
-$('iFile').addEventListener('input',onFilePicked);
+function armPickWatchdog(){
+  pickArmedAt=Date.now();
+  pickSawChange=false;
+  setTimeout(function(){
+    if(pickSawChange) return;
+    if(Date.now()-pickArmedAt<1400) return;
+    if(activeFile) return;
+    showCaptiveBanner('NO FILE PICKER OPENED — USE CHROME');
+    $('mImg').textContent='CAPTIVE BLOCK: OPEN IN CHROME, THEN PICK PHOTO';
+  },1500);
+}
+
+['iGallery','iCamera'].forEach(function(id){
+  const el=$(id);
+  el.addEventListener('change',onFilePicked);
+  el.addEventListener('input',onFilePicked);
+  el.addEventListener('click',armPickWatchdog);
+  el.addEventListener('focus',armPickWatchdog);
+});
 
 async function uploadImg(){
-  const f=$('iFile').files&&$('iFile').files[0];
-  if(!f){$('mImg').textContent='SELECT A PHOTO FIRST';return;}
+  const f=activeFile||(($('iGallery').files&&$('iGallery').files[0])||($('iCamera').files&&$('iCamera').files[0]));
+  if(!f){
+    $('mImg').textContent='SELECT GALLERY OR CAMERA FIRST';
+    if(likelyCaptive()) showCaptiveBanner('OPEN IN CHROME TO PICK A PHOTO');
+    return;
+  }
   if(f.size>1600*1024){$('mImg').textContent='FILE TOO LARGE (MAX ~1.5MB)';return;}
-  const title=($('iTitle').value.trim()||f.name.replace(/\.[^.]+$/,'')||'PHOTO').slice(0,56);
-  $('btnImg').disabled=true;$('pickLbl').style.pointerEvents='none';
+  const title=($('iTitle').value.trim()||(f.name||'photo').replace(/\.[^.]+$/,'')||'PHOTO').slice(0,56);
+  $('btnImg').disabled=true;
   $('mImg').textContent='UPLOADING PHOTO...';
   try{
     const form=new FormData();
@@ -239,13 +336,16 @@ async function uploadImg(){
     const r=await fetch('/api/add_image',{method:'POST',body:form});
     const t=await r.text();
     if(!r.ok)throw new Error(t||('HTTP '+r.status));
-    $('iTitle').value='';$('iFile').value='';
+    $('iTitle').value='';
+    try{$('iGallery').value='';}catch(e){}
+    try{$('iCamera').value='';}catch(e){}
+    activeFile=null;
     $('iName').textContent='NO FILE SELECTED';
     $('iPrev').style.display='none';$('iPrev').removeAttribute('src');
     $('mImg').textContent='PHOTO SAVED TO WATCH';
     await loadList();
   }catch(e){$('mImg').textContent='ERR: '+(e&&e.message?e.message:e);}
-  $('btnImg').disabled=false;$('pickLbl').style.pointerEvents='';
+  $('btnImg').disabled=false;
 }
 
 async function delNote(id){
@@ -832,11 +932,19 @@ void NotesApp::registerWebRoutes() {
 }
 
 void NotesApp::handleHttpCaptiveRedirect() {
-    _web.sendHeader("Location", "http://192.168.4.1/", true);
+    // Cache-bust so phones do not keep a stale portal without native file inputs
+    _web.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+    _web.sendHeader("Pragma", "no-cache");
+    _web.sendHeader("Location", "http://192.168.4.1/?v=3", true);
     _web.send(302, "text/plain", "");
 }
 
 void NotesApp::handleHttpRoot() {
+    _web.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+    _web.sendHeader("Pragma", "no-cache");
+    _web.sendHeader("Expires", "0");
+    // Visible marker in serial so flash/content can be verified
+    Serial.println("[NOTES] Serving SoftAP portal HTML v3 (native file inputs)");
     _web.send_P(200, "text/html; charset=utf-8", kPortalHtml);
 }
 
@@ -2049,7 +2157,7 @@ void NotesApp::renderPortal(Canvas &c, const ColorTheme &theme) {
     c.drawTextRight(372, 198, "OPEN", 2, mid, 1);
 
     c.drawText(38, 232, "URL", 2, dim, 1);
-    c.drawTextRight(372, 232, "192.168.4.1", 2, pri, 1);
+    c.drawTextRight(372, 232, "192.168.4.1/?v=3", 2, pri, 1);
 
     char cliBuf[16];
     snprintf(cliBuf, sizeof(cliBuf), "%d", WiFi.softAPgetStationNum());
@@ -2062,8 +2170,8 @@ void NotesApp::renderPortal(Canvas &c, const ColorTheme &theme) {
     c.drawTextRight(372, 300, stBuf, 2, mid, 1);
 
     c.drawHLine(44, 336, 322, dim);
-    c.drawTextCentered(205, 356, "CONNECT PHONE TO CGB-WATCH", 2, mid, 1);
-    c.drawTextCentered(205, 382, "PORTAL OPENS AUTOMATICALLY", 1, dim, 1);
+    c.drawTextCentered(205, 350, "OPEN URL IN CHROME", 2, mid, 1);
+    c.drawTextCentered(205, 376, "CAPTIVE SHEET BLOCKS PHOTOS", 1, dim, 1);
 
     // Bottom buttons
     c.fillChamferRect(20, 426, 178, 56, 8, dark);
