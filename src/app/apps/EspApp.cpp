@@ -1,4 +1,5 @@
 #include "EspApp.h"
+#include "../../hw/SdManager.h"
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -185,6 +186,8 @@ void EspApp::utf8Append(char *buf, size_t &len, size_t cap, const char *utf8Str)
 
 void EspApp::onEnter(HardwareManager &hw, ThemeManager &themes) {
     (void)themes;
+    // Free shared SPI SD before ESP-NOW (same failure mode as CHAT + SD).
+    SdManager::instance().releaseForRadio(hw);
     _view          = View::DEVICES;
     _hasTarget     = false;
     _targetOnline  = false;

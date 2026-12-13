@@ -2,6 +2,7 @@
 
 #include "../../gfx/Canvas.h"
 #include "../../hw/HardwareManager.h"
+#include "../../hw/SdManager.h"
 #include "../ThemeManager.h"
 #include <FS.h>
 #include <DNSServer.h>
@@ -56,6 +57,11 @@ public:
     }
 
     bool isPortalRunning() const { return _portalActive; }
+    bool isListLoading() const { return _loadPhase != LoadPhase::READY; }
+    int noteCount() const { return _noteCount; }
+    float freeMB() const { return _freeMB; }
+    float totalMB() const { return _totalMB; }
+    StorageKind storageKind() const { return _storage; }
 
     // Serial diagnostic self-test (verifies mount, create/read/delete, AP start/stop)
     void runSelfTest(HardwareManager &hw);
@@ -68,6 +74,14 @@ private:
         VIEW_IMAGE,
         NEW_TITLE,
         NEW_BODY
+    };
+
+    enum class LoadPhase : uint8_t {
+        SHOW_UI = 0,   // paint empty/cached UI first
+        REQUEST_MOUNT, // ask SdManager
+        WAIT_MOUNT,    // pump SdManager
+        SCAN_LIST,     // build note metadata
+        READY
     };
 
     enum class KbPage : uint8_t {
@@ -86,7 +100,7 @@ private:
     };
 
     // Storage helpers
-    bool mountStorage(HardwareManager &hw);
+    bool syncFromSdManager();
     void refreshList();
     bool saveTextNote(const char *title, const char *body, char *outId = nullptr, size_t outIdLen = 0);
     bool deleteNoteById(const char *id);
@@ -133,9 +147,12 @@ private:
     StorageKind _storage     = StorageKind::NONE;
     fs::FS *_fs              = nullptr;
     bool _storageMounted     = false;
+    bool _listCached         = false;
     float _freeMB            = 0.0f;
     float _totalMB           = 0.0f;
     uint32_t _idSeq          = 0;
+    LoadPhase _loadPhase     = LoadPhase::READY;
+    uint8_t _uiFrames        = 0;
 
     // Notes list
     NoteMeta _notes[MAX_NOTES] = {};

@@ -1,6 +1,7 @@
 #include "WatchUI.h"
 #include "BootAnimation.h"
 #include "../gfx/CgbBrand.h"
+#include "../hw/SdManager.h"
 
 #include <Arduino.h>
 #include <math.h>
@@ -55,6 +56,7 @@ static const char *screenName(WatchUI::Screen s) {
         case WatchUI::Screen::DISPLAY_PWR:   return "DISPLAY_PWR";
         case WatchUI::Screen::DATETIME:      return "DATETIME";
         case WatchUI::Screen::SYSTEM:        return "SYSTEM";
+        case WatchUI::Screen::SD_MEMORY:     return "SD_MEMORY";
         case WatchUI::Screen::APP_CALC:      return "CALC";
         case WatchUI::Screen::APP_WIFI:      return "WI-FI";
         case WatchUI::Screen::APP_CHAT:      return "CHAT";
@@ -89,7 +91,8 @@ void WatchUI::resetInactivityTimer() {
 
 bool WatchUI::isSettingsSubScreen(Screen s) const {
     return s == Screen::THEME || s == Screen::DISPLAY_PWR ||
-           s == Screen::DATETIME || s == Screen::SYSTEM;
+           s == Screen::DATETIME || s == Screen::SYSTEM ||
+           s == Screen::SD_MEMORY;
 }
 
 void WatchUI::enterIdlePower() {
@@ -99,6 +102,9 @@ void WatchUI::enterIdlePower() {
     if (_loraApp.isRadioActive() || _hw.isLoraPowered()) {
         _loraApp.onExit(_hw);
     }
+    // Drop SD rail + SPI driver while the panel sleeps (saves ALDO1 + avoids
+    // stale bus ownership when a radio app wakes next).
+    SdManager::instance().releaseForRadio(_hw);
     // NOTES portal / ESP torch already block auto-sleep while active.
     // CHAT/ESP stop ESP-NOW on their own onExit.
     _lastSleepBlePumpMs = 0;
@@ -134,15 +140,20 @@ void WatchUI::switchScreen(Screen next) {
         // Clean entry hooks
         if (next == Screen::DATETIME) {
             _editTime = _hw.getTime();
+        } else if (next == Screen::SD_MEMORY) {
+            SdManager::instance().requestMount(_hw);
         } else if (next == Screen::APP_WIFI) {
+            SdManager::instance().releaseForRadio(_hw);
             _wifiApp.onEnter();
         } else if (next == Screen::APP_CHAT) {
             _chatApp.onEnter(_hw);
         } else if (next == Screen::APP_ESP) {
             _espApp.onEnter(_hw, _themes);
         } else if (next == Screen::APP_LORA) {
+            SdManager::instance().releaseForRadio(_hw);
             _loraApp.onEnter(_hw);
         } else if (next == Screen::APP_RFSCAN) {
+            SdManager::instance().releaseForRadio(_hw);
             _rfScanApp.onEnter(_hw);
         } else if (next == Screen::APP_NOTES) {
             _notesApp.onEnter(_hw);
@@ -280,6 +291,17 @@ void WatchUI::update() {
             _lastSecond = wt.second;
             _dirty = true;
         }
+    } else if (_screen == Screen::SD_MEMORY) {
+        if (SdManager::instance().pump(_hw)) {
+            _dirty = true;
+        }
+        // Refresh DET / capacity widgets while this screen is open
+        static uint32_t s_sdUiMs = 0;
+        uint32_t nowUi = millis();
+        if (nowUi - s_sdUiMs >= 800) {
+            s_sdUiMs = nowUi;
+            _dirty = true;
+        }
     } else if (_screen == Screen::SYSTEM || _screen == Screen::SETTINGS_MENU || _screen == Screen::APPS_GRID) {
         if (static_cast<int32_t>(renderNow - _lastRenderMs) >= 1000) {
             _dirty = true;
@@ -302,6 +324,7 @@ void WatchUI::handleTouch(const TouchEvent &ev) {
         case Screen::DISPLAY_PWR:   handleDisplayPwrTouch(ev);    break;
         case Screen::DATETIME:      handleDateTimeTouch(ev);      break;
         case Screen::SYSTEM:        handleSystemTouch(ev);        break;
+        case Screen::SD_MEMORY:     handleSdMemoryTouch(ev);      break;
         case Screen::APP_CALC:
             if (_calcApp.handleTouch(ev, _hw)) switchScreen(Screen::APPS_GRID);
             else _dirty = true;
@@ -406,18 +429,19 @@ void WatchUI::handleSettingsMenuTouch(const TouchEvent &ev) {
 
     const int cardX  = 24;
     const int cardW  = 362;
-    const int cardH  = 84;
-    const int gapY   = 14;
-    const int startY = 96;
+    const int cardH  = 68;
+    const int gapY   = 8;
+    const int startY = 92;
 
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         Rect card = {cardX, startY + i * (cardH + gapY), cardW, cardH};
         if (card.contains(ev.x, ev.y)) {
             switch (i) {
                 case 0: switchScreen(Screen::THEME);       break;
                 case 1: switchScreen(Screen::DISPLAY_PWR); break;
                 case 2: switchScreen(Screen::DATETIME);    break;
-                case 3: switchScreen(Screen::SYSTEM);      break;
+                case 3: switchScreen(Screen::SD_MEMORY);   break;
+                case 4: switchScreen(Screen::SYSTEM);      break;
             }
             return;
         }
@@ -632,6 +656,12 @@ void WatchUI::handleSystemTouch(const TouchEvent &ev) {
         return;
     }
 
+    Rect sdBtn = {24, 318, 362, 52};
+    if (sdBtn.contains(ev.x, ev.y)) {
+        switchScreen(Screen::SD_MEMORY);
+        return;
+    }
+
     Rect replayBtn = {24, 384, 174, 86};
     if (replayBtn.contains(ev.x, ev.y)) {
         BootAnimation::play(_hw, _themes);
@@ -644,6 +674,38 @@ void WatchUI::handleSystemTouch(const TouchEvent &ev) {
     if (rebootBtn.contains(ev.x, ev.y)) {
         delay(80);
         ESP.restart();
+    }
+}
+
+void WatchUI::handleSdMemoryTouch(const TouchEvent &ev) {
+    if (ev.type == GestureType::SWIPE_RIGHT) {
+        switchScreen(Screen::SETTINGS_MENU);
+        return;
+    }
+    if (ev.type != GestureType::TAP) return;
+
+    Rect backBtn = {12, 16, 110, 56};
+    if (backBtn.contains(ev.x, ev.y)) {
+        switchScreen(Screen::SETTINGS_MENU);
+        return;
+    }
+
+    SdManager &sd = SdManager::instance();
+
+    // REFRESH — remount + recount
+    Rect refreshBtn = {24, 424, 174, 58};
+    if (refreshBtn.contains(ev.x, ev.y)) {
+        sd.releaseForRadio(_hw);
+        sd.requestMount(_hw);
+        _dirty = true;
+        return;
+    }
+
+    // NOTES — jump to cheat sheets
+    Rect notesBtn = {212, 424, 174, 58};
+    if (notesBtn.contains(ev.x, ev.y)) {
+        switchScreen(Screen::APP_NOTES);
+        return;
     }
 }
 
@@ -673,6 +735,7 @@ void WatchUI::render() {
         case Screen::DISPLAY_PWR:   renderDisplayPwr(c);    break;
         case Screen::DATETIME:      renderDateTime(c);      break;
         case Screen::SYSTEM:        renderSystem(c);        break;
+        case Screen::SD_MEMORY:     renderSdMemory(c);      break;
         case Screen::APP_CALC:
             _calcApp.render(c, theme);
             break;
@@ -1060,7 +1123,7 @@ void WatchUI::renderSettingsMenu(Canvas &c) {
     const uint16_t cBorder  = Canvas::rgbScaled(theme.primary, 110);
     const uint16_t cSurface = Canvas::rgbScaled(theme.primary, 20);
 
-    char sub1[40], sub2[40], sub3[40], sub4[40];
+    char sub1[40], sub2[40], sub3[40], sub4[40], sub5[40];
     snprintf(sub1, sizeof(sub1), "ACTIVE: %s", theme.name);
 
     int brightPct = ((static_cast<int>(_themes.brightness()) - 30) * 100) / (255 - 30);
@@ -1072,32 +1135,47 @@ void WatchUI::renderSettingsMenu(Canvas &c) {
     }
     snprintf(sub3, sizeof(sub3), "%02u:%02u  %02u.%02u.%04u",
              wt.hour, wt.minute, wt.day, wt.month, wt.year);
-    if (batt.percent >= 0) {
-        snprintf(sub4, sizeof(sub4), "BAT %d%% (%uMV)  REBOOT", batt.percent, batt.mv);
+
+    SdManager &sd = SdManager::instance();
+    if (sd.cardPresent(_hw)) {
+        if (sd.isMounted()) {
+            snprintf(sub4, sizeof(sub4), "%s  %.0f/%.0f MB",
+                     sd.backendBadge(), sd.freeMB(), sd.totalMB());
+        } else {
+            snprintf(sub4, sizeof(sub4), "CARD IN  %s", sd.statusLabel());
+        }
     } else {
-        snprintf(sub4, sizeof(sub4), "INFO  REPLAY INTRO  REBOOT");
+        snprintf(sub4, sizeof(sub4), "NO CARD  FLASH OK");
     }
 
-    const char *titles[4] = {"COLOR THEME", "DISPLAY & POWER", "TIME & DATE", "SYSTEM & INFO"};
-    const char *subs[4]   = {sub1, sub2, sub3, sub4};
+    if (batt.percent >= 0) {
+        snprintf(sub5, sizeof(sub5), "BAT %d%% (%uMV)  REBOOT", batt.percent, batt.mv);
+    } else {
+        snprintf(sub5, sizeof(sub5), "INFO  REPLAY INTRO  REBOOT");
+    }
+
+    const char *titles[5] = {
+        "COLOR THEME", "DISPLAY & POWER", "TIME & DATE", "SD MEMORY", "SYSTEM & INFO"
+    };
+    const char *subs[5] = {sub1, sub2, sub3, sub4, sub5};
 
     const int cardX  = 24;
     const int cardW  = 362;
-    const int cardH  = 84;
-    const int gapY   = 14;
-    const int startY = 96;
+    const int cardH  = 68;
+    const int gapY   = 8;
+    const int startY = 92;
 
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         int cy = startY + i * (cardH + gapY);
-        c.fillChamferRect(cardX, cy, cardW, cardH, 14, cSurface);
-        c.drawChamferRect(cardX, cy, cardW, cardH, 14, 2, cBorder);
+        c.fillChamferRect(cardX, cy, cardW, cardH, 12, cSurface);
+        c.drawChamferRect(cardX, cy, cardW, cardH, 12, 2, cBorder);
 
-        c.fillRect(cardX + 12, cy + 18, 5, cardH - 36, cPrimary);
-        c.drawText(cardX + 30, cy + 18, titles[i], 3, cPrimary, 1);
-        c.drawText(cardX + 30, cy + 52, subs[i],   2, cMid,     1);
+        c.fillRect(cardX + 12, cy + 14, 5, cardH - 28, cPrimary);
+        c.drawText(cardX + 30, cy + 12, titles[i], 2, cPrimary, 1);
+        c.drawText(cardX + 30, cy + 40, subs[i],   2, cMid,     1);
 
         if (i == 0) {
-            c.fillChamferRect(cardX + cardW - 56, cy + 24, 26, 36, 6, cPrimary);
+            c.fillChamferRect(cardX + cardW - 52, cy + 16, 22, 36, 5, cPrimary);
         }
         c.drawChevron(cardX + cardW - 18, cy + cardH / 2, 8, 6, 2, 2, cPrimary);
     }
@@ -1263,10 +1341,10 @@ void WatchUI::renderSystem(Canvas &c) {
     const uint16_t cBorder  = Canvas::rgbScaled(theme.primary, 110);
     const uint16_t cSurface = Canvas::rgbScaled(theme.primary, 20);
 
-    c.fillChamferRect(24, 96, 362, 270, 14, cSurface);
-    c.drawChamferRect(24, 96, 362, 270, 14, 2, cBorder);
+    c.fillChamferRect(24, 96, 362, 208, 14, cSurface);
+    c.drawChamferRect(24, 96, 362, 208, 14, 2, cBorder);
 
-    char line1[40], line2[40], line3[40], line4[40], line5[40], line6[40];
+    char line1[40], line2[40], line3[40], line4[40], line5[40];
     snprintf(line1, sizeof(line1), "HW: LILYGO T-WATCH ULTRA");
     if (batt.percent >= 0) {
         snprintf(line2, sizeof(line2), "BATT: %d%%  %u MV", batt.percent, batt.mv);
@@ -1279,7 +1357,6 @@ void WatchUI::renderSystem(Canvas &c) {
     snprintf(line5, sizeof(line5), "TP:   %s  PSRAM: %uKB",
              _hw.hasTouch() ? _hw.touchModel() : "ERR",
              static_cast<unsigned>(ESP.getPsramSize() / 1024));
-    snprintf(line6, sizeof(line6), "THEME: %s", theme.name);
 
     c.drawText(42, 118, line1, 2, cPrimary, 1);
     c.drawHLine(42, 144, 326, Canvas::rgbScaled(theme.primary, 50));
@@ -1287,8 +1364,18 @@ void WatchUI::renderSystem(Canvas &c) {
     c.drawText(42, 194, line3, 2, cMid,     1);
     c.drawText(42, 228, line4, 2, cMid,     1);
     c.drawText(42, 262, line5, 2, cMid,     1);
-    c.drawText(42, 296, line6, 2, cPrimary, 1);
-    c.drawText(42, 332, "FW: CGB OS V2.0", 2, Canvas::rgbScaled(theme.primary, 120), 1);
+
+    SdManager &sd = SdManager::instance();
+    char sdLine[40];
+    if (sd.cardPresent(_hw)) {
+        snprintf(sdLine, sizeof(sdLine), "SD: IN  %s", sd.statusLabel());
+    } else {
+        snprintf(sdLine, sizeof(sdLine), "SD: OUT  %s", sd.backendBadge());
+    }
+    c.fillChamferRect(24, 318, 362, 52, 10, cSurface);
+    c.drawChamferRect(24, 318, 362, 52, 10, 2, cBorder);
+    c.drawText(42, 336, sdLine, 2, cPrimary, 1);
+    c.drawChevron(368, 344, 8, 6, 2, 2, cPrimary);
 
     c.fillChamferRect(24, 384, 174, 86, 12, cSurface);
     c.drawChamferRect(24, 384, 174, 86, 12, 2, cPrimary);
@@ -1298,4 +1385,87 @@ void WatchUI::renderSystem(Canvas &c) {
     c.fillChamferRect(212, 384, 174, 86, 12, cPrimary);
     c.drawTextCentered(299, 410, "REBOOT", 2, 0x0000, 1);
     c.drawTextCentered(299, 436, "WATCH", 2, 0x0000, 1);
+}
+
+void WatchUI::renderSdMemory(Canvas &c) {
+    const ColorTheme &theme = _themes.current();
+    SdManager &sd = SdManager::instance();
+    drawHeader(c, "SD MEMORY", sd.backendBadge());
+
+    const uint16_t pri  = Canvas::rgb(theme.primary);
+    const uint16_t mid  = Canvas::rgbScaled(theme.primary, 165);
+    const uint16_t dim  = Canvas::rgbScaled(theme.primary, 80);
+    const uint16_t dark = Canvas::rgbScaled(theme.primary, 22);
+    const uint16_t brd  = Canvas::rgbScaled(theme.primary, 110);
+
+    const bool present = sd.cardPresent(_hw);
+    const bool mounted = sd.isMounted();
+
+    // Widget 1 — card presence / mount
+    c.fillChamferRect(24, 92, 362, 72, 12, dark);
+    c.drawChamferRect(24, 92, 362, 72, 12, 2, brd);
+    c.drawText(40, 108, "CARD", 2, dim, 1);
+    c.drawTextRight(370, 108, present ? "INSERTED" : "EMPTY", 2, pri, 1);
+    c.drawText(40, 136, "MOUNT", 2, dim, 1);
+    char mountBuf[24];
+    snprintf(mountBuf, sizeof(mountBuf), "%s  %s",
+             mounted ? sd.backendBadge() : "—",
+             sd.statusLabel());
+    c.drawTextRight(370, 136, mountBuf, 2, mid, 1);
+
+    // Widget 2 — capacity bar (free / used / total)
+    c.fillChamferRect(24, 176, 362, 100, 12, dark);
+    c.drawChamferRect(24, 176, 362, 100, 12, 2, brd);
+    c.drawText(40, 192, "CAPACITY", 2, dim, 1);
+    char capBuf[36];
+    if (mounted && sd.totalMB() > 0.05f) {
+        snprintf(capBuf, sizeof(capBuf), "%.0f / %.0f MB", sd.freeMB(), sd.totalMB());
+    } else {
+        snprintf(capBuf, sizeof(capBuf), present ? "MOUNTING…" : "NO VOLUME");
+    }
+    c.drawTextRight(370, 192, capBuf, 2, pri, 1);
+
+    const int trackX = 40;
+    const int trackY = 228;
+    const int trackW = 330;
+    const int trackH = 22;
+    c.fillChamferRect(trackX, trackY, trackW, trackH, 6, Canvas::rgbScaled(theme.primary, 36));
+    c.drawChamferRect(trackX, trackY, trackW, trackH, 6, 1, brd);
+    if (mounted && sd.totalMB() > 0.05f) {
+        float usedRatio = sd.usedMB() / sd.totalMB();
+        if (usedRatio < 0.0f) usedRatio = 0.0f;
+        if (usedRatio > 1.0f) usedRatio = 1.0f;
+        int fillW = static_cast<int>(usedRatio * (trackW - 6));
+        if (fillW < 4 && usedRatio > 0.0f) fillW = 4;
+        if (fillW > 0) {
+            c.fillChamferRect(trackX + 3, trackY + 3, fillW, trackH - 6, 4, pri);
+        }
+        char usedBuf[36];
+        snprintf(usedBuf, sizeof(usedBuf), "USED %.0f MB", sd.usedMB());
+        c.drawText(40, 256, usedBuf, 1, mid, 1);
+    }
+
+    // Widget 3 — note / file counts
+    c.fillChamferRect(24, 290, 174, 110, 12, dark);
+    c.drawChamferRect(24, 290, 174, 110, 12, 2, brd);
+    c.drawText(40, 308, "NOTES", 2, dim, 1);
+    char notesBuf[16];
+    snprintf(notesBuf, sizeof(notesBuf), "%d",
+             mounted ? sd.noteFileCount() : _notesApp.noteCount());
+    c.drawText(40, 348, notesBuf, 4, pri, 1);
+
+    c.fillChamferRect(212, 290, 174, 110, 12, dark);
+    c.drawChamferRect(212, 290, 174, 110, 12, 2, brd);
+    c.drawText(228, 308, "OTHER", 2, dim, 1);
+    char otherBuf[16];
+    snprintf(otherBuf, sizeof(otherBuf), "%d", mounted ? sd.otherFileCount() : 0);
+    c.drawText(228, 348, otherBuf, 4, pri, 1);
+
+    // Actions
+    c.fillChamferRect(24, 424, 174, 58, 10, dark);
+    c.drawChamferRect(24, 424, 174, 58, 10, 2, pri);
+    c.drawTextCentered(111, 444, "REFRESH", 2, pri, 1);
+
+    c.fillChamferRect(212, 424, 174, 58, 10, pri);
+    c.drawTextCentered(299, 444, "NOTES", 2, 0x0000, 1);
 }

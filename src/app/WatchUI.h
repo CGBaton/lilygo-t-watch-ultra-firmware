@@ -21,6 +21,7 @@ public:
         DISPLAY_PWR,
         DATETIME,
         SYSTEM,
+        SD_MEMORY,
         APP_CALC,
         APP_WIFI,
         APP_CHAT,
@@ -76,6 +77,7 @@ private:
     void handleDisplayPwrTouch(const TouchEvent &ev);
     void handleDateTimeTouch(const TouchEvent &ev);
     void handleSystemTouch(const TouchEvent &ev);
+    void handleSdMemoryTouch(const TouchEvent &ev);
 
     void render();
     void drawHeader(Canvas &c, const char *title, const char *rightText = nullptr);
@@ -89,6 +91,7 @@ private:
     void renderDisplayPwr(Canvas &c);
     void renderDateTime(Canvas &c);
     void renderSystem(Canvas &c);
+    void renderSdMemory(Canvas &c);
 
     void resetInactivityTimer();
     void switchScreen(Screen next);

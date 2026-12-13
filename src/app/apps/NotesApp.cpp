@@ -1,5 +1,6 @@
 #include "NotesApp.h"
 #include "../../hw/BoardConfig.h"
+#include "../../hw/SdManager.h"
 
 #include <Arduino.h>
 #include <LittleFS.h>
@@ -265,77 +266,38 @@ void NotesApp::generateNoteId(char *out, size_t outLen) {
              static_cast<unsigned>(_idSeq & 0xFF));
 }
 
-bool NotesApp::mountStorage(HardwareManager &hw) {
-    if (_storageMounted && _fs) {
-        updateStorageStats();
-        return true;
+bool NotesApp::syncFromSdManager() {
+    SdManager &sd = SdManager::instance();
+    if (!sd.isMounted() || !sd.fs()) {
+        _storageMounted = false;
+        _fs             = nullptr;
+        _storage        = StorageKind::NONE;
+        return false;
     }
 
-    _storage = StorageKind::NONE;
-    _fs      = nullptr;
-
-    // 1) Try microSD card first (ALDO1 = 3.3V, shared SPI2 with LoRa/NFC CS HIGH)
-    hw.setSdPower(true);
-    delay(15);
-    bool sdOk = false;
-    if (SD.begin(BoardConfig::PIN_SD_CS, SPI, 10000000)) {
-        if (SD.cardType() != CARD_NONE) {
-            if (!SD.exists(kNotesDir)) {
-                SD.mkdir(kNotesDir);
-            }
-            File probe = SD.open("/cgb_notes/.probe", FILE_WRITE);
-            if (probe) {
-                probe.print("ok");
-                probe.close();
-                SD.remove("/cgb_notes/.probe");
-                sdOk = true;
-            }
-        }
+    _fs             = sd.fs();
+    _storageMounted = true;
+    if (sd.backend() == SdManager::Backend::SD) {
+        _storage = StorageKind::SD;
+    } else if (sd.backend() == SdManager::Backend::FLASH) {
+        _storage = StorageKind::FLASH;
+    } else {
+        _storage = StorageKind::NONE;
     }
-
-    if (sdOk) {
-        _storage        = StorageKind::SD;
-        _fs             = &SD;
-        _storageMounted = true;
-        updateStorageStats();
-        Serial.printf("[NOTES] Storage mounted: SD (%.1f / %.1f MB free)\n", _freeMB, _totalMB);
-        return true;
-    }
-
-    // No readable/writable SD card -> power down SD rail and seamlessly fall back to LittleFS
-    SD.end();
-    hw.setSdPower(false);
-
-    if (LittleFS.begin(true)) {
-        if (!LittleFS.exists(kNotesDir)) {
-            LittleFS.mkdir(kNotesDir);
-        }
-        _storage        = StorageKind::FLASH;
-        _fs             = &LittleFS;
-        _storageMounted = true;
-        updateStorageStats();
-        Serial.printf("[NOTES] Storage mounted: FLASH LittleFS (%.1f / %.1f MB free)\n", _freeMB, _totalMB);
-        return true;
-    }
-
-    Serial.println("[NOTES] ERROR: Neither SD nor LittleFS mounted!");
-    return false;
+    updateStorageStats();
+    return true;
 }
 
 void NotesApp::updateStorageStats() {
+    SdManager &sd = SdManager::instance();
+    if (sd.isMounted()) {
+        sd.refreshCapacity();
+        _freeMB  = sd.freeMB();
+        _totalMB = sd.totalMB();
+        return;
+    }
     _freeMB  = 0.0f;
     _totalMB = 0.0f;
-    if (_storage == StorageKind::SD) {
-        uint64_t total = SD.totalBytes();
-        uint64_t used  = SD.usedBytes();
-        _totalMB = total / (1024.0f * 1024.0f);
-        _freeMB  = (total > used ? (total - used) : 0) / (1024.0f * 1024.0f);
-    } else if (_storage == StorageKind::FLASH) {
-        size_t total = LittleFS.totalBytes();
-        size_t used  = LittleFS.usedBytes();
-        _totalMB = total / (1024.0f * 1024.0f);
-        _freeMB  = (total > used ? (total - used) : 0) / (1024.0f * 1024.0f);
-    }
 }
 
 void NotesApp::refreshList() {
@@ -427,6 +389,8 @@ void NotesApp::refreshList() {
     int maxPage = (_noteCount > 0) ? ((_noteCount - 1) / kRowsPerPage) : 0;
     if (_listPage > maxPage) _listPage = maxPage;
     updateStorageStats();
+    SdManager::instance().setCachedNoteCount(_noteCount);
+    _listCached = true;
     _dirty = true;
 }
 
@@ -456,6 +420,7 @@ bool NotesApp::saveTextNote(const char *title, const char *body, char *outId, si
         strncpy(outId, id, outIdLen - 1);
         outId[outIdLen - 1] = '\0';
     }
+    SdManager::instance().markNotesChanged();
     refreshList();
     return true;
 }
@@ -472,6 +437,7 @@ bool NotesApp::deleteNoteById(const char *id) {
     if (_fs->exists(pImg)) removed |= _fs->remove(pImg);
 
     if (removed) {
+        SdManager::instance().markNotesChanged();
         refreshList();
     }
     return removed;
@@ -850,6 +816,7 @@ void NotesApp::handleHttpAddImageUpload() {
 
 void NotesApp::handleHttpAddImageDone() {
     if (_uploadOk) {
+        SdManager::instance().markNotesChanged();
         refreshList();
         _web.send(200, "application/json", "{\"ok\":true}");
     } else {
@@ -871,29 +838,85 @@ void NotesApp::handleHttpDelete() {
 // =============================================================================
 
 void NotesApp::onEnter(HardwareManager &hw) {
-    _view          = View::LIST;
-    _confirmDelete = false;
+    (void)hw;
+    _view            = View::LIST;
+    _confirmDelete   = false;
     _deleteTargetIdx = -1;
     closeActiveNote();
-    mountStorage(hw);
-    refreshList();
-    _dirty = true;
-}
+    _uiFrames = 0;
+    _dirty    = true;
 
-void NotesApp::onExit(HardwareManager &hw) {
-    stopPortal();
-    closeActiveNote();
-    _confirmDelete = false;
-    if (_storage == StorageKind::SD) {
-        SD.end();
-        hw.setSdPower(false);
-        _storageMounted = false;
-        _fs = nullptr;
+    // Instant enter: paint UI first. Remount/scan runs in update() after 1–2 frames.
+    // Keep cached list visible when SdManager still holds the volume.
+    if (syncFromSdManager() && _listCached && _noteCount >= 0) {
+        updateStorageStats();
+        _loadPhase = LoadPhase::READY;
+    } else if (syncFromSdManager()) {
+        _loadPhase = LoadPhase::SHOW_UI;
+    } else {
+        _loadPhase = LoadPhase::SHOW_UI;
     }
 }
 
-void NotesApp::update(HardwareManager &hw) {
+void NotesApp::onExit(HardwareManager &hw) {
     (void)hw;
+    stopPortal();
+    closeActiveNote();
+    _confirmDelete = false;
+    // Keep SD mounted for fast re-entry + SD widgets. Radio apps / idle sleep
+    // call SdManager::releaseForRadio() to free the shared SPI bus.
+    _loadPhase = LoadPhase::READY;
+}
+
+void NotesApp::update(HardwareManager &hw) {
+    SdManager &sd = SdManager::instance();
+
+    // Radio apps / idle sleep may have released the shared SD bus under us.
+    if (_storageMounted && !sd.isMounted()) {
+        _storageMounted = false;
+        _fs             = nullptr;
+        _storage        = StorageKind::NONE;
+        if (_loadPhase == LoadPhase::READY && !_portalActive) {
+            // Stay READY with cached list; next write/open remounts via onEnter path.
+        }
+    }
+
+    if (_loadPhase == LoadPhase::SHOW_UI) {
+        if (_uiFrames < 2) {
+            ++_uiFrames;
+            _dirty = true;
+        } else {
+            _loadPhase = LoadPhase::REQUEST_MOUNT;
+        }
+    }
+
+    if (_loadPhase == LoadPhase::REQUEST_MOUNT) {
+        sd.requestMount(hw);
+        _loadPhase = LoadPhase::WAIT_MOUNT;
+        _dirty = true;
+    }
+
+    if (_loadPhase == LoadPhase::WAIT_MOUNT) {
+        if (sd.pump(hw)) {
+            _dirty = true;
+        }
+        if (!sd.isBusy()) {
+            if (syncFromSdManager()) {
+                _loadPhase = _listCached ? LoadPhase::READY : LoadPhase::SCAN_LIST;
+            } else {
+                _loadPhase = LoadPhase::READY;
+                _dirty = true;
+            }
+        }
+    }
+
+    if (_loadPhase == LoadPhase::SCAN_LIST) {
+        refreshList();
+        _listCached = true;
+        _loadPhase  = LoadPhase::READY;
+        _dirty      = true;
+    }
+
     if (_portalActive) {
         _dns.processNextRequest();
         _web.handleClient();
@@ -1258,13 +1281,23 @@ void NotesApp::renderList(Canvas &c, const ColorTheme &theme) {
     const uint16_t dark = Canvas::rgbScaled(theme.primary, 24);
 
     // Status sub-bar
-    char leftBuf[32], rightBuf[32];
-    snprintf(leftBuf, sizeof(leftBuf), "%d NOTES%s", _noteCount, _portalActive ? " | AP ON" : "");
-    snprintf(rightBuf, sizeof(rightBuf), "FREE %.1fMB", _freeMB);
+    char leftBuf[36], rightBuf[32];
+    if (_loadPhase != LoadPhase::READY) {
+        snprintf(leftBuf, sizeof(leftBuf), "LOADING%s", _portalActive ? " | AP ON" : "");
+        snprintf(rightBuf, sizeof(rightBuf), "%s", storageBadge());
+    } else {
+        snprintf(leftBuf, sizeof(leftBuf), "%d NOTES%s", _noteCount, _portalActive ? " | AP ON" : "");
+        snprintf(rightBuf, sizeof(rightBuf), "FREE %.1fMB", _freeMB);
+    }
     c.drawText(20, 82, leftBuf, 2, mid, 1);
     c.drawTextRight(390, 82, rightBuf, 2, dim, 1);
 
-    if (_noteCount == 0) {
+    if (_loadPhase != LoadPhase::READY && _noteCount == 0) {
+        c.drawChamferRect(28, 168, 354, 156, 12, 1, dim);
+        c.drawTextCentered(205, 214, "READING STORAGE", 2, pri, 1);
+        c.drawTextCentered(205, 250, "UI READY — PLEASE WAIT", 2, dim, 1);
+        c.drawTextCentered(205, 282, SdManager::instance().statusLabel(), 1, dim, 1);
+    } else if (_noteCount == 0) {
         c.drawChamferRect(28, 168, 354, 156, 12, 1, dim);
         c.drawTextCentered(205, 214, "NO CHEAT SHEETS", 2, pri, 1);
         c.drawTextCentered(205, 250, "TAP + NEW OR WI-FI AP", 2, dim, 1);
@@ -1643,7 +1676,16 @@ void NotesApp::renderDeleteConfirm(Canvas &c, const ColorTheme &theme) {
 
 void NotesApp::runSelfTest(HardwareManager &hw) {
     Serial.println("=== NOTES SELF-TEST START ===");
-    bool mOk = mountStorage(hw);
+    SdManager &sd = SdManager::instance();
+    sd.requestMount(hw);
+    uint32_t t0 = millis();
+    while (sd.isBusy() && (millis() - t0) < 8000) {
+        sd.pump(hw);
+        delay(10);
+        yield();
+    }
+    bool mOk = syncFromSdManager();
+    if (mOk) refreshList();
     Serial.printf("[TEST] Mount: %s | Backend: %s | Free: %.2f / %.2f MB\n",
                   mOk ? "OK" : "FAIL", storageBadge(), _freeMB, _totalMB);
 
@@ -1678,11 +1720,9 @@ void NotesApp::runSelfTest(HardwareManager &hw) {
     stopPortal();
     Serial.printf("[TEST] Portal SoftAP stop: OK (active=%d)\n", _portalActive ? 1 : 0);
 
-    if (_storage == StorageKind::SD) {
-        SD.end();
-        hw.setSdPower(false);
-        _storageMounted = false;
-        _fs = nullptr;
-    }
+    sd.releaseForRadio(hw);
+    _storageMounted = false;
+    _fs = nullptr;
+    _storage = StorageKind::NONE;
     Serial.println("=== NOTES SELF-TEST DONE ===");
 }

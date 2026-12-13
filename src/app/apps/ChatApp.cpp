@@ -1,4 +1,5 @@
 #include "ChatApp.h"
+#include "../../hw/SdManager.h"
 
 #include <Arduino.h>
 #include <LittleFS.h>
@@ -146,7 +147,8 @@ ChatApp::RoomThread *ChatApp::roomForIndex(int peerIdx) {
 // =============================================================================
 
 bool ChatApp::ensureChatFs() {
-    if (!LittleFS.begin(true)) {
+    // Never format-on-fail during CHAT open (can WDT / look like a reboot).
+    if (!LittleFS.begin(false) && !LittleFS.begin(true)) {
         Serial.println("[CHAT] LittleFS mount failed");
         return false;
     }
@@ -288,14 +290,30 @@ void ChatApp::enqueueRxFromTask(const uint8_t *mac, const uint8_t *data, int len
 bool ChatApp::startEspNow() {
     if (_radioActive) return true;
 
+    // Clean radio bring-up: WIFI_OFF first (Notes SoftAP / prior STA can leave
+    // the stack half-configured), then STA + ESP-NOW on channel 1.
     WiFi.persistent(false);
+    WiFi.disconnect(true, true);
+    WiFi.mode(WIFI_OFF);
+    delay(40);
+    yield();
+
     WiFi.mode(WIFI_STA);
     WiFi.setSleep(false);
     WiFi.setAutoReconnect(false);
     WiFi.disconnect(false, false);
     delay(40);
+    yield();
 
-    esp_wifi_set_channel(CGB_CHAT_CHANNEL, WIFI_SECOND_CHAN_NONE);
+    esp_err_t chErr = esp_wifi_set_channel(CGB_CHAT_CHANNEL, WIFI_SECOND_CHAN_NONE);
+    if (chErr != ESP_OK) {
+        Serial.printf("[CHAT] set_channel failed (%d), retrying after WIFI_OFF\n", static_cast<int>(chErr));
+        WiFi.mode(WIFI_OFF);
+        delay(30);
+        WiFi.mode(WIFI_STA);
+        delay(30);
+        esp_wifi_set_channel(CGB_CHAT_CHANNEL, WIFI_SECOND_CHAN_NONE);
+    }
     esp_read_mac(_myMac, ESP_MAC_WIFI_STA);
 
     if (esp_now_init() != ESP_OK) {
@@ -691,13 +709,18 @@ void ChatApp::utf8Append(char *buf, size_t &len, size_t cap, const char *utf8Str
 // =============================================================================
 
 void ChatApp::onEnter(HardwareManager &hw) {
-    (void)hw;
+    // Root cause of SD+CHAT reboot: shared SPI SD driver / ALDO1 left active
+    // while Wi‑Fi/ESP-NOW initializes. Always release SD before radio bring-up.
+    SdManager::instance().releaseForRadio(hw);
+    yield();
+
     ensureThreadsAllocated();
     loadNickname();
 
     // Load persisted LittleFS conversations once (never wipes RAM history across app switches!)
     if (!_fsLoaded) {
         loadAllSavedFromFs();
+        yield();
     }
 
     // Strict mutual presence: clear live ONLINE flags until peers respond right now
