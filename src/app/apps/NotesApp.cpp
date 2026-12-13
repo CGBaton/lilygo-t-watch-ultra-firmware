@@ -438,18 +438,39 @@ struct JpegDecodeTarget {
 };
 
 static int jpegDrawRgb565(JPEGDRAW *pDraw) {
-    if (!pDraw || !pDraw->pUser) return 0;
+    // IMPORTANT: always return 1. Returning 0 aborts DecodeJPEG early but still
+    // reports success — that left only one MCU strip ("fragment") on the watch.
+    // JPEGDEC pads MCU blocks; use iWidthUsed for visible pixels and iWidth as stride.
+    if (!pDraw || !pDraw->pUser) return 1;
     auto *tgt = static_cast<JpegDecodeTarget *>(pDraw->pUser);
-    if (!tgt->buf || pDraw->x < 0 || pDraw->y < 0) return 0;
-    if (pDraw->x + pDraw->iWidth > tgt->width) return 0;
-    if (pDraw->y + pDraw->iHeight > tgt->height) return 0;
+    if (!tgt->buf || !pDraw->pPixels) return 1;
+
+    int x = pDraw->x;
+    int y = pDraw->y;
+    if (x >= tgt->width || y >= tgt->height) return 1;
+
+    const int srcStride = (pDraw->iWidth > 0) ? pDraw->iWidth : 1;
+    int copyW = (pDraw->iWidthUsed > 0) ? pDraw->iWidthUsed : pDraw->iWidth;
+    int copyH = pDraw->iHeight;
+    if (copyW <= 0 || copyH <= 0) return 1;
+
+    if (x < 0) {
+        copyW += x;
+        x = 0;
+    }
+    if (y < 0) {
+        copyH += y;
+        y = 0;
+    }
+    if (x + copyW > tgt->width) copyW = tgt->width - x;
+    if (y + copyH > tgt->height) copyH = tgt->height - y;
+    if (copyW <= 0 || copyH <= 0) return 1;
 
     const uint16_t *src = reinterpret_cast<const uint16_t *>(pDraw->pPixels);
-    for (int row = 0; row < pDraw->iHeight; ++row) {
-        uint16_t *dst = tgt->buf + static_cast<size_t>(pDraw->y + row) * tgt->width + pDraw->x;
-        memcpy(dst, src + row * pDraw->iWidth, static_cast<size_t>(pDraw->iWidth) * 2u);
+    for (int row = 0; row < copyH; ++row) {
+        uint16_t *dst = tgt->buf + static_cast<size_t>(y + row) * tgt->width + x;
+        memcpy(dst, src + static_cast<size_t>(row) * srcStride, static_cast<size_t>(copyW) * 2u);
     }
-    // SoftAP + decode can run long on core0 — keep the task watchdog alive
     static uint8_t s_feed;
     if ((++s_feed & 0x07) == 0) {
         notesFeedWatchdog();
@@ -498,7 +519,7 @@ static int pngDrawRgb565(PNGDRAW *pDraw) {
 static JpegDecodeTarget *s_jpegTgt = nullptr;
 
 static int jpegDrawRgb565Static(JPEGDRAW *pDraw) {
-    if (!pDraw || !s_jpegTgt) return 0;
+    if (!pDraw || !s_jpegTgt) return 1;
     pDraw->pUser = s_jpegTgt;
     return jpegDrawRgb565(pDraw);
 }
@@ -1031,7 +1052,7 @@ void NotesApp::handleHttpRoot() {
     _web.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
     _web.sendHeader("Pragma", "no-cache");
     _web.sendHeader("Expires", "0");
-    Serial.println("[NOTES] Serving SoftAP portal HTML v4 (client JPEG resize)");
+    Serial.println("[NOTES] Serving SoftAP portal HTML v4 (full-frame JPEG decode)");
     _web.send_P(200, "text/html; charset=utf-8", kPortalHtml);
 }
 
@@ -1445,13 +1466,10 @@ bool NotesApp::decodeJpegFileToNote(const char *srcPath, const char *title, char
         return false;
     }
 
-    // Always downscale hard for SoftAP path — never decode multi-MP at 1:1
+    // Fit-contain into 410x1200 via JPEGDEC MCU scale (power-of-two), then optional nn shrink.
+    // Client v4 already sends <=410-wide JPEG — usually scale=0 (full decode).
     int scale = 0;
     while (scale < 3 && ((srcW >> scale) > kMaxImgW || (srcH >> scale) > kMaxImgH)) {
-        ++scale;
-    }
-    // Extra safety: anything still >820 wide after scale forces another step
-    if (scale < 3 && (srcW >> scale) > 820) {
         ++scale;
     }
 
@@ -1460,16 +1478,16 @@ bool NotesApp::decodeJpegFileToNote(const char *srcPath, const char *title, char
     if (scaledW <= 0) scaledW = 1;
     if (scaledH <= 0) scaledH = 1;
 
+    // Final note size: fit-contain (no crop) into max bounds
     uint16_t outW = static_cast<uint16_t>(scaledW);
     uint16_t outH = static_cast<uint16_t>(scaledH);
-    if (scaledW > kMaxImgW) {
-        outW = kMaxImgW;
-        outH = static_cast<uint16_t>(std::max(1, (scaledH * kMaxImgW) / scaledW));
-        if (outH > kMaxImgH) outH = kMaxImgH;
-    } else if (scaledH > kMaxImgH) {
-        outH = kMaxImgH;
-        outW = static_cast<uint16_t>(std::max(1, (scaledW * kMaxImgH) / scaledH));
+    if (scaledW > kMaxImgW || scaledH > kMaxImgH) {
+        const float fit = std::min(static_cast<float>(kMaxImgW) / scaledW,
+                                   static_cast<float>(kMaxImgH) / scaledH);
+        outW = static_cast<uint16_t>(std::max(1, static_cast<int>(scaledW * fit + 0.5f)));
+        outH = static_cast<uint16_t>(std::max(1, static_cast<int>(scaledH * fit + 0.5f)));
         if (outW > kMaxImgW) outW = kMaxImgW;
+        if (outH > kMaxImgH) outH = kMaxImgH;
     }
 
     int opts = 0;
@@ -1477,7 +1495,6 @@ bool NotesApp::decodeJpegFileToNote(const char *srcPath, const char *title, char
     else if (scale == 2) opts = JPEG_SCALE_QUARTER;
     else if (scale >= 3) opts = JPEG_SCALE_EIGHTH;
 
-    // Decode into one buffer only (match MCU scale size); nn-shrink afterward if needed
     const size_t decBytes = static_cast<size_t>(scaledW) * static_cast<size_t>(scaledH) * 2u;
     uint16_t *decoded = static_cast<uint16_t *>(heap_caps_malloc(decBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!decoded) {
@@ -1491,12 +1508,13 @@ bool NotesApp::decodeJpegFileToNote(const char *srcPath, const char *title, char
     s_jpegDec.setPixelType(RGB565_BIG_ENDIAN);
     JpegDecodeTarget tgt;
     tgt.buf = decoded;
-    tgt.width = static_cast<uint16_t>(scaledW);
-    tgt.height = static_cast<uint16_t>(scaledH);
+    tgt.width = static_cast<uint16_t>(std::min(scaledW, 65535));
+    tgt.height = static_cast<uint16_t>(std::min(scaledH, 65535));
     s_jpegTgt = &tgt;
     notesFeedWatchdog();
     const bool ok = (s_jpegDec.decode(0, 0, opts) == 1);
     s_jpegTgt = nullptr;
+    const int jpegErr = s_jpegDec.getLastError();
     s_jpegDec.close();
     free(raw);
     notesFeedWatchdog();
@@ -1504,29 +1522,45 @@ bool NotesApp::decodeJpegFileToNote(const char *srcPath, const char *title, char
     if (!ok) {
         free(decoded);
         setUploadError("JPEG DECODE FAILED");
+        Serial.printf("[NOTES] JPEG decode fail err=%d %dx%d scale=%d\n", jpegErr, srcW, srcH, scale);
         return false;
     }
 
+    // Sanity: decoded buffer should not be almost empty (fragment detect)
+    {
+        size_t nonzero = 0;
+        const size_t sampleN = decBytes / 2;
+        const size_t step = (sampleN > 4096) ? (sampleN / 4096) : 1;
+        for (size_t i = 0; i < sampleN; i += step) {
+            if (decoded[i] != 0) ++nonzero;
+        }
+        if (nonzero < 8) {
+            free(decoded);
+            setUploadError("JPEG LOOKS EMPTY — RETRY");
+            return false;
+        }
+    }
+
     uint16_t *pixels = decoded;
-    uint16_t *scaled = nullptr;
+    uint16_t *fitted = nullptr;
     if (outW != static_cast<uint16_t>(scaledW) || outH != static_cast<uint16_t>(scaledH)) {
         const size_t outBytes = static_cast<size_t>(outW) * outH * 2u;
-        scaled = static_cast<uint16_t *>(heap_caps_malloc(outBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-        if (!scaled) {
+        fitted = static_cast<uint16_t *>(heap_caps_malloc(outBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!fitted) {
             free(decoded);
             setUploadError("OOM SCALE BUFFER");
             return false;
         }
         for (int y = 0; y < outH; ++y) {
-            int sy = (y * scaledH) / outH;
+            const int sy = (y * scaledH) / outH;
             const uint16_t *srcRow = decoded + static_cast<size_t>(sy) * scaledW;
-            uint16_t *dstRow = scaled + static_cast<size_t>(y) * outW;
+            uint16_t *dstRow = fitted + static_cast<size_t>(y) * outW;
             for (int x = 0; x < outW; ++x) {
                 dstRow[x] = srcRow[(x * scaledW) / outW];
             }
             if ((y & 0x1F) == 0) notesFeedWatchdog();
         }
-        pixels = scaled;
+        pixels = fitted;
         free(decoded);
     }
 
