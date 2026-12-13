@@ -157,7 +157,7 @@ private:
     bool handleListTouch(const TouchEvent &ev, HardwareManager &hw);
     bool handlePortalTouch(const TouchEvent &ev, HardwareManager &hw);
     bool handleTextViewerTouch(const TouchEvent &ev);
-    bool handleImageViewerTouch(const TouchEvent &ev);
+    bool handleImageViewerTouch(const TouchEvent &ev, HardwareManager &hw);
     bool handleComposerTouch(const TouchEvent &ev);
     bool handleDeleteConfirmTouch(const TouchEvent &ev);
 
@@ -205,11 +205,12 @@ private:
     int16_t _imgDragLastX    = -1;
     int16_t _imgDragLastY    = -1;
     bool _imgPinching        = false;
-    float _imgPinchStartDist = 0.0f;
-    float _imgPinchStartZoom = 1.0f;
-    float _imgPinchFocusX    = 0.0f;
-    float _imgPinchFocusY    = 0.0f;
+    float _imgPinchPrevDist  = 0.0f;
+    float _imgPinchPrevMidX  = 0.0f;
+    float _imgPinchPrevMidY  = 0.0f;
     bool _imgDidPanZoom      = false;
+    int16_t _imgGestureStartX = 0;
+    int16_t _imgGestureStartY = 0;
     uint32_t _imgLastTapMs   = 0;
     int16_t _imgLastTapX     = 0;
     int16_t _imgLastTapY     = 0;

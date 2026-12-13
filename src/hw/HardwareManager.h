@@ -67,6 +67,9 @@ public:
     bool pollTouch(TouchEvent &outEvent);
     bool isTouching() const { return _touchActive; }
     void consumeTouchUntilRelease(uint32_t cooldownMs = 180);
+    // When true: emit DRAG/TAP/RELEASE only (no mid-gesture SWIPE). For image pan/pinch.
+    void setTouchDragOnly(bool enabled) { _touchDragOnly = enabled; }
+    bool touchDragOnly() const { return _touchDragOnly; }
 
     // Physical buttons (BOOT GPIO0 + PMU power key short press)
     bool consumeWakeOrBackButton();
@@ -160,6 +163,7 @@ private:
     // Touch gesture state machine
     bool _touchActive              = false;
     bool _swipeFired               = false;
+    bool _touchDragOnly            = false;
     bool _ignoreTouchUntilRelease  = false;
     uint32_t _touchCooldownUntilMs = 0;
     int16_t _touchStartX           = 0;

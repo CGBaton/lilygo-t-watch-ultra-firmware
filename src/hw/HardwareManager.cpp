@@ -574,14 +574,22 @@ bool HardwareManager::pollTouch(TouchEvent &outEvent) {
                 _swipeFired = false;
                 return false;
             }
+            outEvent.x = _touchLastX;
+            outEvent.y = _touchLastY;
+            outEvent.startX = _touchStartX;
+            outEvent.startY = _touchStartY;
+            outEvent.fingers = 1;
+            if (_touchDragOnly) {
+                int16_t dx = _touchLastX - _touchStartX;
+                int16_t dy = _touchLastY - _touchStartY;
+                outEvent.type = (abs(dx) < 36 && abs(dy) < 36)
+                                    ? GestureType::TAP
+                                    : GestureType::RELEASE;
+                return true;
+            }
             if (!_swipeFired) {
                 int16_t dx = _touchLastX - _touchStartX;
                 int16_t dy = _touchLastY - _touchStartY;
-                outEvent.x = _touchLastX;
-                outEvent.y = _touchLastY;
-                outEvent.startX = _touchStartX;
-                outEvent.startY = _touchStartY;
-                outEvent.fingers = 1;
 
                 if (abs(dy) >= 48 && abs(dy) > (abs(dx) * 5) / 4) {
                     outEvent.type = (dy < 0) ? GestureType::SWIPE_UP : GestureType::SWIPE_DOWN;
@@ -595,9 +603,6 @@ bool HardwareManager::pollTouch(TouchEvent &outEvent) {
                 return true;
             }
             outEvent.type = GestureType::RELEASE;
-            outEvent.x = _touchLastX;
-            outEvent.y = _touchLastY;
-            outEvent.fingers = 1;
             return true;
         }
         return false;
@@ -674,6 +679,17 @@ bool HardwareManager::pollTouch(TouchEvent &outEvent) {
                 return true;
             }
 
+            // Drag-only (image viewer): keep a continuous DRAG stream — no SWIPE jumps
+            if (_touchDragOnly) {
+                outEvent.type    = GestureType::DRAG;
+                outEvent.x       = tx;
+                outEvent.y       = ty;
+                outEvent.startX  = _touchStartX;
+                outEvent.startY  = _touchStartY;
+                outEvent.fingers = 1;
+                return true;
+            }
+
             int16_t dx = tx - _touchStartX;
             int16_t dy = ty - _touchStartY;
 
@@ -720,6 +736,18 @@ bool HardwareManager::pollTouch(TouchEvent &outEvent) {
         outEvent.startX = _touchStartX;
         outEvent.startY = _touchStartY;
         outEvent.fingers = 1;
+
+        if (_touchDragOnly) {
+            // No swipe promotion — TAP if almost still, else RELEASE (viewer handles edge-exit)
+            int16_t dx = _touchLastX - _touchStartX;
+            int16_t dy = _touchLastY - _touchStartY;
+            if (abs(dx) < 36 && abs(dy) < 36) {
+                outEvent.type = GestureType::TAP;
+            } else {
+                outEvent.type = GestureType::RELEASE;
+            }
+            return true;
+        }
 
         if (!_swipeFired) {
             int16_t dx = _touchLastX - _touchStartX;

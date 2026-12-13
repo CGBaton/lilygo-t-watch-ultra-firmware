@@ -766,9 +766,12 @@ void NotesApp::resetImageViewTransform() {
     _imgDragLastX      = -1;
     _imgDragLastY      = -1;
     _imgPinching       = false;
-    _imgPinchStartDist = 0.0f;
-    _imgPinchStartZoom = 1.0f;
+    _imgPinchPrevDist  = 0.0f;
+    _imgPinchPrevMidX  = 0.0f;
+    _imgPinchPrevMidY  = 0.0f;
     _imgDidPanZoom     = false;
+    _imgGestureStartX  = 0;
+    _imgGestureStartY  = 0;
     _imgShowHud        = true;
 }
 
@@ -1781,7 +1784,7 @@ void NotesApp::onEnter(HardwareManager &hw) {
 }
 
 void NotesApp::onExit(HardwareManager &hw) {
-    (void)hw;
+    hw.setTouchDragOnly(false);
     stopPortal();
     closeActiveNote();
     _confirmDelete = false;
@@ -1860,19 +1863,22 @@ void NotesApp::update(HardwareManager &hw) {
 // =============================================================================
 
 bool NotesApp::handleTouch(const TouchEvent &ev, HardwareManager &hw) {
+    bool handled = false;
     if (_confirmDelete) {
-        return handleDeleteConfirmTouch(ev);
+        handled = handleDeleteConfirmTouch(ev);
+    } else {
+        switch (_view) {
+            case View::LIST:       handled = handleListTouch(ev, hw); break;
+            case View::AP_PORTAL:  handled = handlePortalTouch(ev, hw); break;
+            case View::VIEW_TEXT:  handled = handleTextViewerTouch(ev); break;
+            case View::VIEW_IMAGE: handled = handleImageViewerTouch(ev, hw); break;
+            case View::NEW_TITLE:
+            case View::NEW_BODY:   handled = handleComposerTouch(ev); break;
+        }
     }
-
-    switch (_view) {
-        case View::LIST:       return handleListTouch(ev, hw);
-        case View::AP_PORTAL:  return handlePortalTouch(ev, hw);
-        case View::VIEW_TEXT:  return handleTextViewerTouch(ev);
-        case View::VIEW_IMAGE: return handleImageViewerTouch(ev);
-        case View::NEW_TITLE:
-        case View::NEW_BODY:   return handleComposerTouch(ev);
-    }
-    return false;
+    // Image viewer owns continuous drag — suppress mid-gesture SWIPE classification
+    hw.setTouchDragOnly(_view == View::VIEW_IMAGE && !_confirmDelete);
+    return handled;
 }
 
 bool NotesApp::handleDeleteConfirmTouch(const TouchEvent &ev) {
@@ -2056,42 +2062,77 @@ bool NotesApp::handleTextViewerTouch(const TouchEvent &ev) {
     return true;
 }
 
-bool NotesApp::handleImageViewerTouch(const TouchEvent &ev) {
+bool NotesApp::handleImageViewerTouch(const TouchEvent &ev, HardwareManager &hw) {
+    (void)hw;
     auto exitViewer = [this]() {
         closeActiveNote();
         _view  = View::LIST;
         _dirty = true;
     };
 
+    auto contentScrollable = [this]() {
+        const float dispW = static_cast<float>(_imgW) * _imgZoom;
+        const float dispH = static_cast<float>(_imgH) * _imgZoom;
+        return (dispW > BoardConfig::SCREEN_WIDTH + 1.0f) ||
+               (dispH > BoardConfig::SCREEN_HEIGHT + 1.0f);
+    };
+
     if (ev.type == GestureType::DRAG) {
         if (ev.fingers >= 2) {
             const float dx = static_cast<float>(ev.x2 - ev.x);
             const float dy = static_cast<float>(ev.y2 - ev.y);
-            const float dist = sqrtf(dx * dx + dy * dy);
-            const float focusX = (ev.x + ev.x2) * 0.5f;
-            const float focusY = (ev.y + ev.y2) * 0.5f;
+            const float dist = std::max(16.0f, sqrtf(dx * dx + dy * dy));
+            const float midX = (ev.x + ev.x2) * 0.5f;
+            const float midY = (ev.y + ev.y2) * 0.5f;
+
+            _imgDragLastX = -1;
+            _imgDragLastY = -1;
+
             if (!_imgPinching) {
                 _imgPinching = true;
-                _imgPinchStartDist = std::max(24.0f, dist);
-                _imgPinchStartZoom = _imgZoom;
-                _imgPinchFocusX = focusX;
-                _imgPinchFocusY = focusY;
-                _imgDragLastX = -1;
-                _imgDragLastY = -1;
-            } else if (_imgPinchStartDist > 1.0f) {
-                applyImageZoomAt(_imgPinchStartZoom * (dist / _imgPinchStartDist),
-                                 _imgPinchFocusX, _imgPinchFocusY);
+                _imgPinchPrevDist = dist;
+                _imgPinchPrevMidX = midX;
+                _imgPinchPrevMidY = midY;
+                _imgGestureStartX = ev.startX;
+                _imgGestureStartY = ev.startY;
+                return true;
+            }
+
+            // Relative pinch: out = zoom in, in = zoom out, around current midpoint
+            const float factor = dist / _imgPinchPrevDist;
+            if (factor > 0.01f && (factor < 0.98f || factor > 1.02f)) {
+                applyImageZoomAt(_imgZoom * factor, midX, midY);
                 _imgDidPanZoom = true;
                 _dirty = true;
             }
+            // Two-finger pan follows midpoint
+            const float mdx = midX - _imgPinchPrevMidX;
+            const float mdy = midY - _imgPinchPrevMidY;
+            if (fabsf(mdx) > 0.5f || fabsf(mdy) > 0.5f) {
+                _imgPanX -= mdx;
+                _imgPanY -= mdy;
+                clampImagePan();
+                _imgDidPanZoom = true;
+                _dirty = true;
+            }
+            _imgPinchPrevDist = dist;
+            _imgPinchPrevMidX = midX;
+            _imgPinchPrevMidY = midY;
             return true;
         }
 
-        // Single-finger pan
-        _imgPinching = false;
+        // One-finger pan (tall page scroll + free pan when zoomed)
+        if (_imgPinching) {
+            _imgPinching = false;
+            _imgDragLastX = ev.x;
+            _imgDragLastY = ev.y;
+            return true;
+        }
         if (_imgDragLastX < 0) {
             _imgDragLastX = ev.x;
             _imgDragLastY = ev.y;
+            _imgGestureStartX = ev.startX;
+            _imgGestureStartY = ev.startY;
             return true;
         }
         const int dx = ev.x - _imgDragLastX;
@@ -2099,6 +2140,7 @@ bool NotesApp::handleImageViewerTouch(const TouchEvent &ev) {
         _imgDragLastX = ev.x;
         _imgDragLastY = ev.y;
         if (dx != 0 || dy != 0) {
+            // Finger moves content with the drag (natural document scroll)
             _imgPanX -= static_cast<float>(dx);
             _imgPanY -= static_cast<float>(dy);
             clampImagePan();
@@ -2109,39 +2151,43 @@ bool NotesApp::handleImageViewerTouch(const TouchEvent &ev) {
     }
 
     if (ev.type == GestureType::RELEASE) {
+        // Left-edge horizontal flick exits — only when not panning content
+        const int dx = ev.x - ev.startX;
+        const int dy = ev.y - ev.startY;
+        const bool edgeStart = ev.startX < 40;
+        const bool mostlyRight = dx >= 72 && abs(dx) > (abs(dy) * 5) / 4;
+        if (edgeStart && mostlyRight && !_imgDidPanZoom) {
+            exitViewer();
+            return true;
+        }
+        // At 1x with no scrollable overflow, full-width swipe-right can exit
+        if (_imgZoom <= 1.05f && !contentScrollable() &&
+            dx >= 80 && abs(dx) > (abs(dy) * 5) / 4 && !_imgDidPanZoom) {
+            exitViewer();
+            return true;
+        }
         _imgPinching  = false;
         _imgDragLastX = -1;
         _imgDragLastY = -1;
         return true;
     }
 
-    // At 1x, swipe-right exits like other apps; when zoomed, swipes become pan nudges
+    // Legacy swipe events (if drag-only briefly off): never exit on vertical;
+    // treat as pan continuation, exit only on clean right edge swipe at 1x
     if (ev.type == GestureType::SWIPE_RIGHT) {
-        if (_imgZoom <= 1.05f && !_imgDidPanZoom) {
+        if (ev.startX < 40 && _imgZoom <= 1.05f && !_imgDidPanZoom) {
             exitViewer();
             return true;
         }
-        _imgPanX += 120.0f;
+        _imgPanX -= 80.0f;
         clampImagePan();
         _dirty = true;
         return true;
     }
-    if (ev.type == GestureType::SWIPE_LEFT) {
-        _imgPanX -= 120.0f;
-        clampImagePan();
-        _dirty = true;
-        return true;
-    }
-    if (ev.type == GestureType::SWIPE_UP) {
-        _imgPanY += 160.0f;
-        clampImagePan();
-        _dirty = true;
-        return true;
-    }
-    if (ev.type == GestureType::SWIPE_DOWN) {
-        _imgPanY -= 160.0f;
-        clampImagePan();
-        _dirty = true;
+    if (ev.type == GestureType::SWIPE_LEFT ||
+        ev.type == GestureType::SWIPE_UP ||
+        ev.type == GestureType::SWIPE_DOWN) {
+        // Absorb — vertical scroll must not exit
         return true;
     }
     if (ev.type != GestureType::TAP) return true;
@@ -2151,7 +2197,6 @@ bool NotesApp::handleImageViewerTouch(const TouchEvent &ev) {
     _imgPinching  = false;
 
     if (_imgDidPanZoom) {
-        // Swallow the tap that follows a pan/pinch so HUD doesn't flicker
         _imgDidPanZoom = false;
         return true;
     }
@@ -2162,7 +2207,6 @@ bool NotesApp::handleImageViewerTouch(const TouchEvent &ev) {
             return true;
         }
         if (ev.x >= 150 && ev.x < 210) {
-            // Zoom out
             applyImageZoomAt(_imgZoom / 1.35f,
                              BoardConfig::SCREEN_WIDTH * 0.5f,
                              BoardConfig::SCREEN_HEIGHT * 0.5f);
@@ -2170,7 +2214,6 @@ bool NotesApp::handleImageViewerTouch(const TouchEvent &ev) {
             return true;
         }
         if (ev.x >= 210 && ev.x < 270) {
-            // Zoom in
             applyImageZoomAt(_imgZoom * 1.35f,
                              BoardConfig::SCREEN_WIDTH * 0.5f,
                              BoardConfig::SCREEN_HEIGHT * 0.5f);
@@ -2202,7 +2245,6 @@ bool NotesApp::handleImageViewerTouch(const TouchEvent &ev) {
     _imgLastTapX  = ev.x;
     _imgLastTapY  = ev.y;
 
-    // Tap elsewhere toggles HUD
     _imgShowHud = !_imgShowHud;
     _dirty = true;
     return true;
@@ -2576,8 +2618,8 @@ void NotesApp::renderImageViewer(Canvas &c, const ColorTheme &theme) {
         c.drawChamferRect(326, 10, 72, 38, 5, 1, pri);
         c.drawTextCentered(362, 22, "DEL", 2, pri, 1);
 
-        char hud[28];
-        snprintf(hud, sizeof(hud), "%.1fX  PINCH/DRAG", static_cast<double>(_imgZoom));
+        char hud[32];
+        snprintf(hud, sizeof(hud), "%.1fX DRAG/PINCH", static_cast<double>(_imgZoom));
         c.fillRect(90, 474, 230, 24, 0x0000);
         c.drawTextCentered(205, 479, hud, 2, pri, 1);
     }
