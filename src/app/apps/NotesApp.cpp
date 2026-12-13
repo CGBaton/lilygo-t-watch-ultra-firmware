@@ -8,17 +8,26 @@
 #include <SPI.h>
 #include <WiFi.h>
 #include <esp_heap_caps.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <JPEGDEC.h>
+#include <PNGdec.h>
 
 namespace {
 
 static constexpr const char *kNotesDir = "/cgb_notes";
+static constexpr const char *kUploadTmp = "/cgb_notes/_upload.bin";
 static constexpr const char *kApSsid   = "CGB-WATCH";
 static constexpr int kRowsPerPage      = 5;
 static constexpr size_t kMaxTextRead   = 16384;
+static constexpr uint32_t kMaxUploadBytes = 1600u * 1024u; // ~1.5 MB SoftAP cap
+static constexpr int kMaxImgW = 410;
+static constexpr int kMaxImgH = 1200;
+static constexpr float kMinZoom = 1.0f;
+static constexpr float kMaxZoom = 4.0f;
 
 static bool hitRect(int px, int py, int x, int y, int w, int h) {
     return px >= x && px < (x + w) && py >= y && py < (y + h);
@@ -71,12 +80,14 @@ static const char *kKbSym[3][11] = {
     {"×","÷","±","√","π","°","<",">",".",",","_"}
 };
 
-// Minimalist CGB-styled Captive Portal HTML stored in flash (PROGMEM)
+// Minimalist CGB-styled Captive Portal HTML stored in flash (PROGMEM).
+// NOTE: avoid CSS clip-path on cards that contain <input type=file> — mobile
+// WebKit hit-testing often makes "Choose file" appear dead inside clipped parents.
 static const char kPortalHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <title>CGB NOTES</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
@@ -84,17 +95,21 @@ body{background:#000;color:#fff;font-family:ui-monospace,SFMono-Regular,Menlo,Co
 .hdr{display:flex;flex-direction:column;align-items:center;padding:8px 0 18px;border-bottom:1px solid #333;margin-bottom:18px}
 .logo{width:210px;height:auto;display:block;margin-bottom:10px}
 .sub{font-size:11px;color:#999;letter-spacing:.18em;text-transform:uppercase}
-.stat{display:flex;justify-content:space-between;align-items:center;border:1px solid #444;padding:10px 12px;margin-bottom:16px;font-size:12px;clip-path:polygon(8px 0,100% 0,100% calc(100% - 8px),calc(100% - 8px) 100%,0 100%,0 8px)}
-.card{border:1px solid #fff;padding:14px;margin-bottom:16px;background:#000;clip-path:polygon(10px 0,100% 0,100% calc(100% - 10px),calc(100% - 10px) 100%,0 100%,0 10px)}
+.hint{font-size:11px;color:#888;line-height:1.45;margin:0 0 14px;border:1px solid #333;padding:10px 12px}
+.hint a{color:#fff}
+.stat{display:flex;justify-content:space-between;align-items:center;border:1px solid #444;padding:10px 12px;margin-bottom:16px;font-size:12px}
+.card{border:1px solid #fff;padding:14px;margin-bottom:16px;background:#000}
 h2{font-size:13px;letter-spacing:.14em;margin-bottom:12px;text-transform:uppercase;border-bottom:1px solid #2a2a2a;padding-bottom:7px}
 label{display:block;font-size:11px;color:#aaa;margin:8px 0 4px;text-transform:uppercase;letter-spacing:.1em}
-input[type=text],textarea,input[type=file]{width:100%;background:#000;color:#fff;border:1px solid #666;padding:10px;font-family:inherit;font-size:14px;outline:none}
+input[type=text],textarea{width:100%;background:#000;color:#fff;border:1px solid #666;padding:10px;font-family:inherit;font-size:16px;outline:none}
 input[type=text]:focus,textarea:focus{border-color:#fff}
 textarea{min-height:110px;resize:vertical}
-.btn{display:inline-block;width:100%;margin-top:12px;background:#fff;color:#000;border:1px solid #fff;padding:12px;font-family:inherit;font-size:13px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;cursor:pointer;clip-path:polygon(8px 0,100% 0,100% calc(100% - 8px),calc(100% - 8px) 100%,0 100%,0 8px)}
+.btn{display:block;width:100%;margin-top:12px;background:#fff;color:#000;border:1px solid #fff;padding:14px;font-family:inherit;font-size:13px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;cursor:pointer;text-align:center;-webkit-appearance:none;appearance:none}
 .btn:active{background:#ccc}
 .btn:disabled{opacity:.45;cursor:default}
-.btn-del{width:auto;margin:0;padding:6px 10px;font-size:11px;background:#000;color:#fff;border:1px solid #fff;clip-path:none}
+.filebtn{position:relative;overflow:hidden;background:#000;color:#fff;border:1px solid #fff}
+.filebtn input{position:absolute;left:0;top:0;width:100%;height:100%;opacity:0;font-size:24px;cursor:pointer}
+.btn-del{width:auto;margin:0;padding:6px 10px;font-size:11px;background:#000;color:#fff;border:1px solid #fff}
 .btn-del:active{background:#fff;color:#000}
 .msg{margin-top:8px;font-size:12px;color:#ccc;min-height:16px}
 .row{display:flex;align-items:center;justify-content:space-between;gap:10px;border:1px solid #333;padding:10px;margin-bottom:8px}
@@ -103,6 +118,7 @@ textarea{min-height:110px;resize:vertical}
 .ttl{font-size:13px;word-break:break-word;vertical-align:middle}
 .sz{font-size:11px;color:#888;margin-top:3px}
 .prev{width:100%;max-height:220px;object-fit:contain;border:1px solid #333;margin-top:8px;display:none;background:#000}
+.fname{font-size:12px;color:#aaa;margin-top:8px;min-height:16px;word-break:break-all}
 </style>
 </head>
 <body>
@@ -115,6 +131,8 @@ textarea{min-height:110px;resize:vertical}
   <div class="sub">CHEAT SHEETS PORTAL</div>
 </div>
 
+<div class="hint">PHOTO TIP: if Choose Photo does nothing, open <a href="http://192.168.4.1/">http://192.168.4.1</a> in Chrome/Safari (not the captive login sheet). JPEG/PNG → SD note.</div>
+
 <div class="stat">
   <span id="stStore">STORAGE: ...</span>
   <span id="stFree">-- MB FREE</span>
@@ -123,21 +141,24 @@ textarea{min-height:110px;resize:vertical}
 <div class="card">
   <h2>+ ADD TEXT CHEAT SHEET</h2>
   <label for="tTitle">TITLE (RU / EN)</label>
-  <input id="tTitle" type="text" maxlength="56" placeholder="Формулы физика / Notes">
+  <input id="tTitle" type="text" maxlength="56" placeholder="Формулы физика / Notes" autocomplete="off">
   <label for="tBody">TEXT</label>
   <textarea id="tBody" placeholder="Введите текст шпаргалки..."></textarea>
-  <button class="btn" id="btnText" onclick="saveText()">SAVE TEXT</button>
+  <button type="button" class="btn" id="btnText" onclick="saveText()">SAVE TEXT</button>
   <div class="msg" id="mText"></div>
 </div>
 
 <div class="card">
-  <h2>+ ADD IMAGE CHEAT SHEET</h2>
+  <h2>+ ADD PHOTO NOTE</h2>
   <label for="iTitle">TITLE (RU / EN)</label>
-  <input id="iTitle" type="text" maxlength="56" placeholder="Таблица / Фото">
-  <label for="iFile">IMAGE (AUTO 410PX WIDE RGB565)</label>
-  <input id="iFile" type="file" accept="image/*" onchange="previewImg()">
+  <input id="iTitle" type="text" maxlength="56" placeholder="Таблица / Фото" autocomplete="off">
+  <label>PHOTO (JPEG / PNG)</label>
+  <label class="btn filebtn" id="pickLbl">CHOOSE PHOTO
+    <input id="iFile" type="file" accept="image/jpeg,image/png,image/*,.jpg,.jpeg,.png" capture="environment">
+  </label>
+  <div class="fname" id="iName">NO FILE SELECTED</div>
   <img id="iPrev" class="prev" alt="">
-  <button class="btn" id="btnImg" onclick="uploadImg()">UPLOAD IMAGE</button>
+  <button type="button" class="btn" id="btnImg" onclick="uploadImg()">UPLOAD PHOTO</button>
   <div class="msg" id="mImg"></div>
 </div>
 
@@ -159,9 +180,9 @@ async function loadList(){
     $('nCnt').textContent=d.notes.length;
     if(!d.notes.length){$('list').innerHTML='<div style="color:#777;font-size:12px">EMPTY</div>';return;}
     $('list').innerHTML=d.notes.map(n=>
-      '<div class="row"><div class="meta"><span class="tag">'+esc(n.type)+'</span><span class="ttl">'+esc(n.title)+'</span>'+
-      '<div class="sz">'+(n.size/1024).toFixed(1)+' KB'+(n.type==='IMG'?' • '+n.w+'x'+n.h:'')+'</div></div>'+
-      '<button class="btn btn-del" onclick="delNote(\''+esc(n.id)+'\')">DELETE</button></div>'
+      '<div class="row"><div class="meta"><span class="tag">'+(n.type==='IMG'?'PIC':esc(n.type))+'</span><span class="ttl">'+esc(n.title)+'</span>'+
+      '<div class="sz">'+(n.size/1024).toFixed(1)+' KB'+(n.type==='IMG'?' • PHOTO '+n.w+'x'+n.h:'')+'</div></div>'+
+      '<button type="button" class="btn btn-del" onclick="delNote(\''+esc(n.id)+'\')">DELETE</button></div>'
     ).join('');
   }catch(e){$('list').textContent='ERROR LOADING LIST';}
 }
@@ -184,53 +205,47 @@ async function saveText(){
   $('btnText').disabled=false;
 }
 
-function previewImg(){
-  const f=$('iFile').files[0];
-  if(!f){$('iPrev').style.display='none';return;}
+function onFilePicked(){
+  const f=$('iFile').files&&$('iFile').files[0];
+  if(!f){
+    $('iName').textContent='NO FILE SELECTED';
+    $('iPrev').style.display='none';
+    $('iPrev').removeAttribute('src');
+    return;
+  }
+  $('iName').textContent=f.name+' ('+Math.round(f.size/1024)+' KB)';
   if(!$('iTitle').value.trim()){$('iTitle').value=f.name.replace(/\.[^.]+$/,'').slice(0,48);}
-  const u=URL.createObjectURL(f);
-  $('iPrev').src=u;$('iPrev').style.display='block';
+  try{
+    const u=URL.createObjectURL(f);
+    $('iPrev').onload=()=>{try{URL.revokeObjectURL(u);}catch(e){}};
+    $('iPrev').src=u;$('iPrev').style.display='block';
+  }catch(e){$('iPrev').style.display='none';}
 }
 
+$('iFile').addEventListener('change',onFilePicked);
+$('iFile').addEventListener('input',onFilePicked);
+
 async function uploadImg(){
-  const f=$('iFile').files[0];
-  if(!f){$('mImg').textContent='SELECT AN IMAGE FIRST';return;}
-  const title=($('iTitle').value.trim()||f.name.replace(/\.[^.]+$/,'')||'IMAGE').slice(0,56);
-  $('btnImg').disabled=true;$('mImg').textContent='CONVERTING TO RGB565...';
+  const f=$('iFile').files&&$('iFile').files[0];
+  if(!f){$('mImg').textContent='SELECT A PHOTO FIRST';return;}
+  if(f.size>1600*1024){$('mImg').textContent='FILE TOO LARGE (MAX ~1.5MB)';return;}
+  const title=($('iTitle').value.trim()||f.name.replace(/\.[^.]+$/,'')||'PHOTO').slice(0,56);
+  $('btnImg').disabled=true;$('pickLbl').style.pointerEvents='none';
+  $('mImg').textContent='UPLOADING PHOTO...';
   try{
-    const img=await new Promise((res,rej)=>{
-      const im=new Image();
-      im.onload=()=>res(im);
-      im.onerror=()=>rej(new Error('BAD IMAGE'));
-      im.src=URL.createObjectURL(f);
-    });
-    const w=410;
-    const h=Math.min(1200,Math.max(16,Math.round(img.height*(w/img.width))));
-    const cv=document.createElement('canvas');
-    cv.width=w;cv.height=h;
-    const ctx=cv.getContext('2d');
-    ctx.fillStyle='#000';ctx.fillRect(0,0,w,h);
-    ctx.imageSmoothingEnabled=true;
-    ctx.imageSmoothingQuality='high';
-    ctx.drawImage(img,0,0,w,h);
-    const rgba=ctx.getImageData(0,0,w,h).data;
-    const bin=new Uint8Array(w*h*2);
-    for(let i=0,o=0;i<rgba.length;i+=4){
-      const c=((rgba[i]&0xF8)<<8)|((rgba[i+1]&0xFC)<<3)|(rgba[i+2]>>3);
-      bin[o++]=(c>>8)&0xFF;
-      bin[o++]=c&0xFF;
-    }
-    $('mImg').textContent='UPLOADING '+w+'x'+h+' ('+Math.round(bin.length/1024)+' KB)...';
     const form=new FormData();
-    form.append('file',new Blob([bin],{type:'application/octet-stream'}),'img.rgb565');
-    const url='/api/add_image?title='+encodeURIComponent(title)+'&w='+w+'&h='+h;
-    const r=await fetch(url,{method:'POST',body:form});
-    if(!r.ok)throw new Error(await r.text());
-    $('iTitle').value='';$('iFile').value='';$('iPrev').style.display='none';
-    $('mImg').textContent='IMAGE SAVED ('+w+'x'+h+')';
+    form.append('title',title);
+    form.append('file',f,f.name||'photo.jpg');
+    const r=await fetch('/api/add_image',{method:'POST',body:form});
+    const t=await r.text();
+    if(!r.ok)throw new Error(t||('HTTP '+r.status));
+    $('iTitle').value='';$('iFile').value='';
+    $('iName').textContent='NO FILE SELECTED';
+    $('iPrev').style.display='none';$('iPrev').removeAttribute('src');
+    $('mImg').textContent='PHOTO SAVED TO WATCH';
     await loadList();
-  }catch(e){$('mImg').textContent='ERR: '+e.message;}
-  $('btnImg').disabled=false;
+  }catch(e){$('mImg').textContent='ERR: '+(e&&e.message?e.message:e);}
+  $('btnImg').disabled=false;$('pickLbl').style.pointerEvents='';
 }
 
 async function delNote(id){
@@ -244,6 +259,81 @@ loadList();
 </script>
 </body>
 </html>)rawliteral";
+
+struct JpegDecodeTarget {
+    uint16_t *buf = nullptr;
+    uint16_t width = 0;
+    uint16_t height = 0;
+};
+
+static int jpegDrawRgb565(JPEGDRAW *pDraw) {
+    if (!pDraw || !pDraw->pUser) return 0;
+    auto *tgt = static_cast<JpegDecodeTarget *>(pDraw->pUser);
+    if (!tgt->buf || pDraw->x < 0 || pDraw->y < 0) return 0;
+    if (pDraw->x + pDraw->iWidth > tgt->width) return 0;
+    if (pDraw->y + pDraw->iHeight > tgt->height) return 0;
+
+    const uint16_t *src = reinterpret_cast<const uint16_t *>(pDraw->pPixels);
+    for (int row = 0; row < pDraw->iHeight; ++row) {
+        uint16_t *dst = tgt->buf + static_cast<size_t>(pDraw->y + row) * tgt->width + pDraw->x;
+        memcpy(dst, src + row * pDraw->iWidth, static_cast<size_t>(pDraw->iWidth) * 2u);
+    }
+    return 1;
+}
+
+struct PngDecodeTarget {
+    uint16_t *buf = nullptr;
+    int width = 0;
+    int height = 0;
+    bool ok = true;
+    PNG *png = nullptr;
+};
+
+static PngDecodeTarget *s_pngTgt = nullptr;
+
+static int pngDrawRgb565(PNGDRAW *pDraw) {
+    if (!pDraw || !s_pngTgt || !s_pngTgt->png) return 0;
+    PngDecodeTarget *tgt = s_pngTgt;
+    if (!tgt->ok || !tgt->buf) return 0;
+    if (pDraw->y < 0 || pDraw->y >= tgt->height || pDraw->iWidth > kMaxImgW) {
+        tgt->ok = false;
+        return 0;
+    }
+
+    uint16_t line[kMaxImgW];
+    // LITTLE_ENDIAN then byte-swap into wire-order for CO5300 blit path
+    tgt->png->getLineAsRGB565(pDraw, line, PNG_RGB565_LITTLE_ENDIAN, 0xFFFFFFFF);
+    uint16_t *dst = tgt->buf + static_cast<size_t>(pDraw->y) * static_cast<size_t>(tgt->width);
+    const int copyW = (pDraw->iWidth < tgt->width) ? pDraw->iWidth : tgt->width;
+    for (int x = 0; x < copyW; ++x) {
+        const uint16_t c = line[x];
+        dst[x] = static_cast<uint16_t>((c << 8) | (c >> 8));
+    }
+    for (int x = copyW; x < tgt->width; ++x) dst[x] = 0;
+    return 1;
+}
+
+static JpegDecodeTarget *s_jpegTgt = nullptr;
+
+static int jpegDrawRgb565Static(JPEGDRAW *pDraw) {
+    if (!pDraw || !s_jpegTgt) return 0;
+    pDraw->pUser = s_jpegTgt;
+    return jpegDrawRgb565(pDraw);
+}
+
+static NotesApp::UploadKind detectUploadKind(const String &name, const String &mime) {
+    String n = name;
+    n.toLowerCase();
+    String m = mime;
+    m.toLowerCase();
+    if (n.endsWith(".png") || m.indexOf("png") >= 0) return NotesApp::UploadKind::PNG;
+    if (n.endsWith(".jpg") || n.endsWith(".jpeg") || m.indexOf("jpeg") >= 0 || m.indexOf("jpg") >= 0) {
+        return NotesApp::UploadKind::JPEG;
+    }
+    if (n.endsWith(".rgb565")) return NotesApp::UploadKind::RGB565;
+    if (m.startsWith("image/")) return NotesApp::UploadKind::JPEG;
+    return NotesApp::UploadKind::NONE;
+}
 
 } // namespace
 
@@ -456,8 +546,53 @@ void NotesApp::closeActiveNote() {
     }
     _imgW          = 0;
     _imgH          = 0;
-    _imgScrollY    = 0;
+    resetImageViewTransform();
     _activeNoteIdx = -1;
+}
+
+void NotesApp::resetImageViewTransform() {
+    _imgZoom           = 1.0f;
+    _imgPanX           = 0.0f;
+    _imgPanY           = 0.0f;
+    _imgDragLastX      = -1;
+    _imgDragLastY      = -1;
+    _imgPinching       = false;
+    _imgPinchStartDist = 0.0f;
+    _imgPinchStartZoom = 1.0f;
+    _imgDidPanZoom     = false;
+    _imgShowHud        = true;
+}
+
+void NotesApp::clampImagePan() {
+    if (_imgW == 0 || _imgH == 0) {
+        _imgPanX = 0;
+        _imgPanY = 0;
+        return;
+    }
+    const float dispW = static_cast<float>(_imgW) * _imgZoom;
+    const float dispH = static_cast<float>(_imgH) * _imgZoom;
+    const float maxX = std::max(0.0f, dispW - static_cast<float>(BoardConfig::SCREEN_WIDTH));
+    const float maxY = std::max(0.0f, dispH - static_cast<float>(BoardConfig::SCREEN_HEIGHT));
+    if (_imgPanX < 0) _imgPanX = 0;
+    if (_imgPanY < 0) _imgPanY = 0;
+    if (_imgPanX > maxX) _imgPanX = maxX;
+    if (_imgPanY > maxY) _imgPanY = maxY;
+}
+
+void NotesApp::applyImageZoomAt(float newZoom, float focusX, float focusY) {
+    if (newZoom < kMinZoom) newZoom = kMinZoom;
+    if (newZoom > kMaxZoom) newZoom = kMaxZoom;
+    if (_imgW == 0 || _imgH == 0) {
+        _imgZoom = newZoom;
+        return;
+    }
+    // Keep the image point under focusX/focusY stable across zoom changes
+    const float imgX = (_imgPanX + focusX) / _imgZoom;
+    const float imgY = (_imgPanY + focusY) / _imgZoom;
+    _imgZoom = newZoom;
+    _imgPanX = imgX * _imgZoom - focusX;
+    _imgPanY = imgY * _imgZoom - focusY;
+    clampImagePan();
 }
 
 bool NotesApp::openNote(int index) {
@@ -525,12 +660,17 @@ bool NotesApp::openNote(int index) {
             memset(reinterpret_cast<uint8_t *>(_imgBuf) + got, 0, pixBytes - got);
         }
 
-        _imgW       = hdr.width;
-        _imgH       = hdr.height;
-        _imgScrollY = 0;
-        _imgShowHud = true;
-        _view       = View::VIEW_IMAGE;
-        _dirty      = true;
+        _imgW = hdr.width;
+        _imgH = hdr.height;
+        resetImageViewTransform();
+        // Tall images: start at top; shorter: center vertically via pan
+        if (_imgH * _imgZoom < BoardConfig::SCREEN_HEIGHT) {
+            _imgPanY = -((BoardConfig::SCREEN_HEIGHT - _imgH * _imgZoom) * 0.5f);
+            // clampImagePan floors at 0 — allow letterbox by rendering offset instead
+            _imgPanY = 0;
+        }
+        _view  = View::VIEW_IMAGE;
+        _dirty = true;
         return true;
     }
 }
@@ -753,75 +893,492 @@ void NotesApp::handleHttpAddImageUpload() {
         _uploadOk       = false;
         _uploadWritten  = 0;
         _uploadExpected = 0;
+        _uploadKind     = UploadKind::NONE;
+        _uploadRgbW     = 0;
+        _uploadRgbH     = 0;
+        _uploadId[0]    = '\0';
+        _uploadTitle[0] = '\0';
 
-        int w = _web.arg("w").toInt();
-        int h = _web.arg("h").toInt();
+        if (_uploadFile) {
+            _uploadFile.close();
+        }
+        if (_fs && _fs->exists(kUploadTmp)) {
+            _fs->remove(kUploadTmp);
+        }
+
         String title = _web.arg("title");
         title.trim();
-        if (title.length() == 0) title = "IMAGE";
+        if (title.length() == 0) title = "PHOTO";
+        if (title.length() > 60) title = title.substring(0, 60);
+        strncpy(_uploadTitle, title.c_str(), sizeof(_uploadTitle) - 1);
 
-        if (!_fs || w <= 0 || w > 410 || h <= 0 || h > 1200) {
+        _uploadKind = detectUploadKind(up.filename, up.type);
+        if (_uploadKind == UploadKind::NONE) {
+            // Some phones omit type/extension — assume JPEG photo
+            _uploadKind = UploadKind::JPEG;
+        }
+
+        // Legacy RGB565 path (optional query w/h) still accepted
+        int w = _web.arg("w").toInt();
+        int h = _web.arg("h").toInt();
+        if (w > 0 && h > 0) {
+            _uploadKind = UploadKind::RGB565;
+            _uploadRgbW = static_cast<uint16_t>(w);
+            _uploadRgbH = static_cast<uint16_t>(h);
+        }
+
+        if (!_fs || _uploadKind == UploadKind::NONE) {
+            Serial.println("[NOTES] Upload rejected: bad kind / no FS");
+            return;
+        }
+        if (!_fs->exists(kNotesDir)) {
+            _fs->mkdir(kNotesDir);
+        }
+        if (_uploadKind == UploadKind::RGB565 &&
+            (_uploadRgbW == 0 || _uploadRgbW > kMaxImgW ||
+             _uploadRgbH == 0 || _uploadRgbH > kMaxImgH)) {
             return;
         }
 
-        generateNoteId(_uploadId, sizeof(_uploadId));
-        char path[64];
-        snprintf(path, sizeof(path), "%s/%s.cgbimg", kNotesDir, _uploadId);
-
-        _uploadFile = _fs->open(path, FILE_WRITE);
-        if (!_uploadFile) return;
-
-        CgbImgHeader hdr = {};
-        memcpy(hdr.magic, "CGBI", 4);
-        hdr.width    = static_cast<uint16_t>(w);
-        hdr.height   = static_cast<uint16_t>(h);
-        hdr.reserved = 0;
-        strncpy(hdr.title, title.c_str(), sizeof(hdr.title) - 1);
-
-        if (_uploadFile.write(reinterpret_cast<const uint8_t *>(&hdr), sizeof(hdr)) == sizeof(hdr)) {
-            _uploadExpected = static_cast<uint32_t>(w) * static_cast<uint32_t>(h) * 2u;
-            _uploadOk       = true;
-        } else {
-            _uploadFile.close();
-            _fs->remove(path);
+        _uploadFile = _fs->open(kUploadTmp, FILE_WRITE);
+        if (!_uploadFile) {
+            Serial.println("[NOTES] Upload temp open failed");
+            return;
         }
+
+        if (_uploadKind == UploadKind::RGB565) {
+            generateNoteId(_uploadId, sizeof(_uploadId));
+            CgbImgHeader hdr = {};
+            memcpy(hdr.magic, "CGBI", 4);
+            hdr.width  = _uploadRgbW;
+            hdr.height = _uploadRgbH;
+            strncpy(hdr.title, _uploadTitle, sizeof(hdr.title) - 1);
+            if (_uploadFile.write(reinterpret_cast<const uint8_t *>(&hdr), sizeof(hdr)) != sizeof(hdr)) {
+                _uploadFile.close();
+                _fs->remove(kUploadTmp);
+                return;
+            }
+            _uploadExpected = static_cast<uint32_t>(_uploadRgbW) * _uploadRgbH * 2u;
+        } else {
+            _uploadExpected = kMaxUploadBytes;
+        }
+        _uploadOk = true;
+        Serial.printf("[NOTES] Upload START kind=%u file=%s\n",
+                      static_cast<unsigned>(_uploadKind), up.filename.c_str());
     } else if (up.status == UPLOAD_FILE_WRITE) {
         if (_uploadOk && _uploadFile) {
             size_t toWrite = up.currentSize;
-            if (_uploadWritten + toWrite > _uploadExpected) {
-                toWrite = (_uploadExpected > _uploadWritten) ? (_uploadExpected - _uploadWritten) : 0;
+            if (_uploadKind == UploadKind::RGB565) {
+                if (_uploadWritten + toWrite > _uploadExpected) {
+                    toWrite = (_uploadExpected > _uploadWritten) ? (_uploadExpected - _uploadWritten) : 0;
+                }
+            } else if (_uploadWritten + toWrite > kMaxUploadBytes) {
+                _uploadOk = false;
+                toWrite = 0;
             }
             if (toWrite > 0) {
                 size_t wrote = _uploadFile.write(up.buf, toWrite);
                 _uploadWritten += wrote;
-                if (wrote != toWrite) {
-                    _uploadOk = false;
-                }
+                if (wrote != toWrite) _uploadOk = false;
             }
         }
     } else if (up.status == UPLOAD_FILE_END || up.status == UPLOAD_FILE_ABORTED) {
         if (_uploadFile) {
             _uploadFile.close();
         }
-        if (up.status == UPLOAD_FILE_ABORTED || !_uploadOk || _uploadWritten < _uploadExpected) {
-            if (_fs && isSafeId(_uploadId)) {
-                char path[64];
-                snprintf(path, sizeof(path), "%s/%s.cgbimg", kNotesDir, _uploadId);
-                _fs->remove(path);
-            }
+        if (up.status == UPLOAD_FILE_ABORTED || !_uploadOk) {
+            if (_fs) _fs->remove(kUploadTmp);
+            _uploadOk = false;
+            return;
+        }
+        if (_uploadKind == UploadKind::RGB565 && _uploadWritten < _uploadExpected) {
+            if (_fs) _fs->remove(kUploadTmp);
+            _uploadOk = false;
+            return;
+        }
+        if (_uploadKind != UploadKind::RGB565 && _uploadWritten < 32) {
+            if (_fs) _fs->remove(kUploadTmp);
             _uploadOk = false;
         }
     }
 }
 
 void NotesApp::handleHttpAddImageDone() {
-    if (_uploadOk) {
-        SdManager::instance().markNotesChanged();
-        refreshList();
+    // Title may arrive as a non-file multipart field after the file stream
+    if (_web.hasArg("title")) {
+        String title = _web.arg("title");
+        title.trim();
+        if (title.length() > 0) {
+            if (title.length() > 60) title = title.substring(0, 60);
+            strncpy(_uploadTitle, title.c_str(), sizeof(_uploadTitle) - 1);
+            _uploadTitle[sizeof(_uploadTitle) - 1] = '\0';
+        }
+    }
+    if (_uploadTitle[0] == '\0') {
+        strncpy(_uploadTitle, "PHOTO", sizeof(_uploadTitle) - 1);
+    }
+
+    if (!_uploadOk) {
+        if (_fs) _fs->remove(kUploadTmp);
+        _web.send(500, "text/plain", "IMAGE UPLOAD FAILED");
+        return;
+    }
+
+    if (finalizeImageUpload(_uploadTitle)) {
         _web.send(200, "application/json", "{\"ok\":true}");
     } else {
-        _web.send(500, "text/plain", "IMAGE UPLOAD FAILED");
+        if (_fs) _fs->remove(kUploadTmp);
+        _web.send(500, "text/plain", "IMAGE DECODE FAILED");
     }
+}
+
+bool NotesApp::writeRgb565Note(const char *title, const uint16_t *pixels, uint16_t w, uint16_t h,
+                               char *outId, size_t outIdLen) {
+    if (!_fs || !pixels || w == 0 || h == 0 || w > kMaxImgW || h > kMaxImgH) return false;
+
+    char id[20];
+    generateNoteId(id, sizeof(id));
+    char path[64];
+    snprintf(path, sizeof(path), "%s/%s.cgbimg", kNotesDir, id);
+
+    File f = _fs->open(path, FILE_WRITE);
+    if (!f) return false;
+
+    CgbImgHeader hdr = {};
+    memcpy(hdr.magic, "CGBI", 4);
+    hdr.width  = w;
+    hdr.height = h;
+    strncpy(hdr.title, (title && title[0]) ? title : "PHOTO", sizeof(hdr.title) - 1);
+
+    const size_t pixBytes = static_cast<size_t>(w) * h * 2u;
+    bool ok = f.write(reinterpret_cast<const uint8_t *>(&hdr), sizeof(hdr)) == sizeof(hdr) &&
+              f.write(reinterpret_cast<const uint8_t *>(pixels), pixBytes) == pixBytes;
+    f.close();
+    if (!ok) {
+        _fs->remove(path);
+        return false;
+    }
+    if (outId && outIdLen > 0) {
+        strncpy(outId, id, outIdLen - 1);
+        outId[outIdLen - 1] = '\0';
+    }
+    return true;
+}
+
+bool NotesApp::decodeJpegFileToNote(const char *srcPath, const char *title, char *outId, size_t outIdLen) {
+    if (!_fs || !srcPath) return false;
+    File f = _fs->open(srcPath, FILE_READ);
+    if (!f) return false;
+    const size_t sz = f.size();
+    if (sz < 32 || sz > kMaxUploadBytes) {
+        f.close();
+        return false;
+    }
+
+    uint8_t *raw = static_cast<uint8_t *>(heap_caps_malloc(sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!raw) {
+        f.close();
+        return false;
+    }
+    size_t got = f.read(raw, sz);
+    f.close();
+    if (got != sz) {
+        free(raw);
+        return false;
+    }
+
+    JPEGDEC jpeg;
+    if (jpeg.openRAM(raw, static_cast<int>(sz), jpegDrawRgb565Static) != 1) {
+        free(raw);
+        return false;
+    }
+
+    int srcW = jpeg.getWidth();
+    int srcH = jpeg.getHeight();
+    if (srcW <= 0 || srcH <= 0) {
+        jpeg.close();
+        free(raw);
+        return false;
+    }
+
+    int scale = 0; // 0=1/1, 1=1/2, 2=1/4, 3=1/8
+    while (scale < 3 && ((srcW >> scale) > kMaxImgW || (srcH >> scale) > kMaxImgH)) {
+        ++scale;
+    }
+    int decW = srcW >> scale;
+    int decH = srcH >> scale;
+    if (decW <= 0) decW = 1;
+    if (decH <= 0) decH = 1;
+    if (decW > kMaxImgW) decW = kMaxImgW;
+    if (decH > kMaxImgH) decH = kMaxImgH;
+
+    // Prefer fitting width to 410 when source is wider after scale
+    uint16_t outW = static_cast<uint16_t>(decW);
+    uint16_t outH = static_cast<uint16_t>(decH);
+    if (decW > kMaxImgW) {
+        outW = kMaxImgW;
+        outH = static_cast<uint16_t>(std::max(1, (decH * kMaxImgW) / decW));
+        if (outH > kMaxImgH) outH = kMaxImgH;
+    }
+
+    const size_t pixBytes = static_cast<size_t>(outW) * outH * 2u;
+    uint16_t *pixels = static_cast<uint16_t *>(heap_caps_malloc(pixBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!pixels) {
+        jpeg.close();
+        free(raw);
+        return false;
+    }
+    memset(pixels, 0, pixBytes);
+
+    jpeg.setPixelType(RGB565_BIG_ENDIAN);
+
+    int opts = 0;
+    if (scale == 1) opts = JPEG_SCALE_HALF;
+    else if (scale == 2) opts = JPEG_SCALE_QUARTER;
+    else if (scale >= 3) opts = JPEG_SCALE_EIGHTH;
+
+    // If openRAM decode size matches outW/outH, draw directly; else decode full then nn-scale.
+    const int scaledW = srcW >> scale;
+    const int scaledH = srcH >> scale;
+    bool ok = false;
+    JpegDecodeTarget tgt;
+    if (scaledW == outW && scaledH == outH) {
+        tgt.buf = pixels;
+        tgt.width = outW;
+        tgt.height = outH;
+        s_jpegTgt = &tgt;
+        ok = (jpeg.decode(0, 0, opts) == 1);
+        s_jpegTgt = nullptr;
+    } else {
+        size_t tmpBytes = static_cast<size_t>(scaledW) * scaledH * 2u;
+        uint16_t *tmp = static_cast<uint16_t *>(heap_caps_malloc(tmpBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (tmp) {
+            memset(tmp, 0, tmpBytes);
+            tgt.buf = tmp;
+            tgt.width = static_cast<uint16_t>(scaledW);
+            tgt.height = static_cast<uint16_t>(scaledH);
+            s_jpegTgt = &tgt;
+            ok = (jpeg.decode(0, 0, opts) == 1);
+            s_jpegTgt = nullptr;
+            if (ok) {
+                for (int y = 0; y < outH; ++y) {
+                    int sy = (y * scaledH) / outH;
+                    for (int x = 0; x < outW; ++x) {
+                        int sx = (x * scaledW) / outW;
+                        pixels[static_cast<size_t>(y) * outW + x] =
+                            tmp[static_cast<size_t>(sy) * scaledW + sx];
+                    }
+                }
+            }
+            free(tmp);
+        }
+    }
+
+    jpeg.close();
+    free(raw);
+
+    if (!ok) {
+        free(pixels);
+        return false;
+    }
+
+    bool saved = writeRgb565Note(title, pixels, outW, outH, outId, outIdLen);
+    free(pixels);
+    Serial.printf("[NOTES] JPEG decoded %dx%d -> %ux%u saved=%d\n", srcW, srcH, outW, outH, saved ? 1 : 0);
+    return saved;
+}
+
+bool NotesApp::decodePngFileToNote(const char *srcPath, const char *title, char *outId, size_t outIdLen) {
+    if (!_fs || !srcPath) return false;
+    File f = _fs->open(srcPath, FILE_READ);
+    if (!f) return false;
+    const size_t sz = f.size();
+    if (sz < 32 || sz > kMaxUploadBytes) {
+        f.close();
+        return false;
+    }
+
+    uint8_t *raw = static_cast<uint8_t *>(heap_caps_malloc(sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!raw) {
+        f.close();
+        return false;
+    }
+    size_t got = f.read(raw, sz);
+    f.close();
+    if (got != sz) {
+        free(raw);
+        return false;
+    }
+
+    PNG png;
+    if (png.openRAM(raw, static_cast<int>(sz), pngDrawRgb565) != PNG_SUCCESS) {
+        free(raw);
+        return false;
+    }
+
+    int srcW = png.getWidth();
+    int srcH = png.getHeight();
+    if (srcW <= 0 || srcH <= 0 || srcW > 4096 || srcH > 4096) {
+        png.close();
+        free(raw);
+        return false;
+    }
+
+    // PNGdec has no MCU scale — only accept sizes that fit after optional width fit
+    uint16_t outW = static_cast<uint16_t>(srcW);
+    uint16_t outH = static_cast<uint16_t>(srcH);
+    if (srcW > kMaxImgW || srcH > kMaxImgH) {
+        // Decode full into temp then nearest-neighbor shrink (PSRAM required)
+        float scale = std::min(static_cast<float>(kMaxImgW) / srcW,
+                               static_cast<float>(kMaxImgH) / srcH);
+        outW = static_cast<uint16_t>(std::max(1, static_cast<int>(srcW * scale)));
+        outH = static_cast<uint16_t>(std::max(1, static_cast<int>(srcH * scale)));
+    }
+    if (outW > kMaxImgW || outH > kMaxImgH) {
+        png.close();
+        free(raw);
+        return false;
+    }
+
+    // Decode at native size into temp buffer when shrink needed
+    const int decW = srcW;
+    const int decH = srcH;
+    if (decW > 2048 || decH > 2048) {
+        // Refuse huge PNG that would blow PSRAM before shrink
+        png.close();
+        free(raw);
+        return false;
+    }
+
+    size_t decBytes = static_cast<size_t>(decW) * decH * 2u;
+    uint16_t *decoded = static_cast<uint16_t *>(heap_caps_malloc(decBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!decoded) {
+        png.close();
+        free(raw);
+        return false;
+    }
+    memset(decoded, 0, decBytes);
+
+    PngDecodeTarget tgt;
+    tgt.buf = decoded;
+    tgt.width = decW;
+    tgt.height = decH;
+    tgt.ok = true;
+    tgt.png = &png;
+    s_pngTgt = &tgt;
+
+    int rc = png.decode(nullptr, 0);
+    s_pngTgt = nullptr;
+    png.close();
+    free(raw);
+
+    if (rc != PNG_SUCCESS || !tgt.ok) {
+        free(decoded);
+        return false;
+    }
+
+    uint16_t *pixels = decoded;
+    uint16_t *scaled = nullptr;
+    if (outW != static_cast<uint16_t>(decW) || outH != static_cast<uint16_t>(decH)) {
+        size_t outBytes = static_cast<size_t>(outW) * outH * 2u;
+        scaled = static_cast<uint16_t *>(heap_caps_malloc(outBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!scaled) {
+            free(decoded);
+            return false;
+        }
+        for (int y = 0; y < outH; ++y) {
+            int sy = (y * decH) / outH;
+            for (int x = 0; x < outW; ++x) {
+                int sx = (x * decW) / outW;
+                scaled[static_cast<size_t>(y) * outW + x] =
+                    decoded[static_cast<size_t>(sy) * decW + sx];
+            }
+        }
+        pixels = scaled;
+        free(decoded);
+    }
+
+    bool saved = writeRgb565Note(title, pixels, outW, outH, outId, outIdLen);
+    free(pixels);
+    Serial.printf("[NOTES] PNG decoded %dx%d -> %ux%u saved=%d\n", srcW, srcH, outW, outH, saved ? 1 : 0);
+    return saved;
+}
+
+bool NotesApp::finalizeImageUpload(const char *title) {
+    if (!_fs || !_uploadOk) return false;
+
+    bool saved = false;
+    char id[20] = {};
+
+    if (_uploadKind == UploadKind::RGB565) {
+        // Temp already contains header+pixels; rename into final note id
+        if (!isSafeId(_uploadId) || _uploadId[0] == '\0') {
+            generateNoteId(_uploadId, sizeof(_uploadId));
+        }
+        char finalPath[64];
+        snprintf(finalPath, sizeof(finalPath), "%s/%s.cgbimg", kNotesDir, _uploadId);
+        if (_fs->exists(finalPath)) _fs->remove(finalPath);
+        // Rewrite title in header
+        File tmp = _fs->open(kUploadTmp, FILE_READ);
+        if (!tmp) return false;
+        size_t sz = tmp.size();
+        uint8_t *buf = static_cast<uint8_t *>(heap_caps_malloc(sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!buf) {
+            // Fallback: stream copy without title patch
+            tmp.close();
+            File out = _fs->open(finalPath, FILE_WRITE);
+            File in  = _fs->open(kUploadTmp, FILE_READ);
+            if (!out || !in) {
+                if (out) out.close();
+                if (in) in.close();
+                return false;
+            }
+            uint8_t chunk[1024];
+            while (in.available()) {
+                size_t n = in.read(chunk, sizeof(chunk));
+                if (n) out.write(chunk, n);
+            }
+            in.close();
+            out.close();
+            saved = true;
+        } else {
+            if (tmp.read(buf, sz) != sz) {
+                free(buf);
+                tmp.close();
+                return false;
+            }
+            tmp.close();
+            if (sz >= sizeof(CgbImgHeader)) {
+                auto *hdr = reinterpret_cast<CgbImgHeader *>(buf);
+                memset(hdr->title, 0, sizeof(hdr->title));
+                strncpy(hdr->title, title ? title : "PHOTO", sizeof(hdr->title) - 1);
+            }
+            File out = _fs->open(finalPath, FILE_WRITE);
+            if (out) {
+                saved = out.write(buf, sz) == sz;
+                out.close();
+            }
+            free(buf);
+        }
+        strncpy(id, _uploadId, sizeof(id) - 1);
+    } else if (_uploadKind == UploadKind::JPEG) {
+        saved = decodeJpegFileToNote(kUploadTmp, title, id, sizeof(id));
+    } else if (_uploadKind == UploadKind::PNG) {
+        saved = decodePngFileToNote(kUploadTmp, title, id, sizeof(id));
+    }
+
+    if (_fs->exists(kUploadTmp)) {
+        _fs->remove(kUploadTmp);
+    }
+
+    if (saved) {
+        SdManager::instance().markNotesChanged();
+        refreshList();
+        Serial.printf("[NOTES] Photo note saved id=%s\n", id);
+    }
+    _uploadOk = false;
+    _uploadKind = UploadKind::NONE;
+    return saved;
 }
 
 void NotesApp::handleHttpDelete() {
@@ -1135,32 +1692,123 @@ bool NotesApp::handleTextViewerTouch(const TouchEvent &ev) {
 }
 
 bool NotesApp::handleImageViewerTouch(const TouchEvent &ev) {
-    const int maxScroll = (_imgH > 502) ? (_imgH - 502) : 0;
-
-    if (ev.type == GestureType::SWIPE_RIGHT) {
+    auto exitViewer = [this]() {
         closeActiveNote();
         _view  = View::LIST;
+        _dirty = true;
+    };
+
+    if (ev.type == GestureType::DRAG) {
+        if (ev.fingers >= 2) {
+            const float dx = static_cast<float>(ev.x2 - ev.x);
+            const float dy = static_cast<float>(ev.y2 - ev.y);
+            const float dist = sqrtf(dx * dx + dy * dy);
+            const float focusX = (ev.x + ev.x2) * 0.5f;
+            const float focusY = (ev.y + ev.y2) * 0.5f;
+            if (!_imgPinching) {
+                _imgPinching = true;
+                _imgPinchStartDist = std::max(24.0f, dist);
+                _imgPinchStartZoom = _imgZoom;
+                _imgPinchFocusX = focusX;
+                _imgPinchFocusY = focusY;
+                _imgDragLastX = -1;
+                _imgDragLastY = -1;
+            } else if (_imgPinchStartDist > 1.0f) {
+                applyImageZoomAt(_imgPinchStartZoom * (dist / _imgPinchStartDist),
+                                 _imgPinchFocusX, _imgPinchFocusY);
+                _imgDidPanZoom = true;
+                _dirty = true;
+            }
+            return true;
+        }
+
+        // Single-finger pan
+        _imgPinching = false;
+        if (_imgDragLastX < 0) {
+            _imgDragLastX = ev.x;
+            _imgDragLastY = ev.y;
+            return true;
+        }
+        const int dx = ev.x - _imgDragLastX;
+        const int dy = ev.y - _imgDragLastY;
+        _imgDragLastX = ev.x;
+        _imgDragLastY = ev.y;
+        if (dx != 0 || dy != 0) {
+            _imgPanX -= static_cast<float>(dx);
+            _imgPanY -= static_cast<float>(dy);
+            clampImagePan();
+            if (abs(dx) + abs(dy) > 2) _imgDidPanZoom = true;
+            _dirty = true;
+        }
+        return true;
+    }
+
+    if (ev.type == GestureType::RELEASE) {
+        _imgPinching  = false;
+        _imgDragLastX = -1;
+        _imgDragLastY = -1;
+        return true;
+    }
+
+    // At 1x, swipe-right exits like other apps; when zoomed, swipes become pan nudges
+    if (ev.type == GestureType::SWIPE_RIGHT) {
+        if (_imgZoom <= 1.05f && !_imgDidPanZoom) {
+            exitViewer();
+            return true;
+        }
+        _imgPanX += 120.0f;
+        clampImagePan();
+        _dirty = true;
+        return true;
+    }
+    if (ev.type == GestureType::SWIPE_LEFT) {
+        _imgPanX -= 120.0f;
+        clampImagePan();
         _dirty = true;
         return true;
     }
     if (ev.type == GestureType::SWIPE_UP) {
-        _imgScrollY += 180;
-        if (_imgScrollY > maxScroll) _imgScrollY = maxScroll;
+        _imgPanY += 160.0f;
+        clampImagePan();
         _dirty = true;
         return true;
     }
     if (ev.type == GestureType::SWIPE_DOWN) {
-        _imgScrollY -= 180;
-        if (_imgScrollY < 0) _imgScrollY = 0;
+        _imgPanY -= 160.0f;
+        clampImagePan();
         _dirty = true;
         return true;
     }
     if (ev.type != GestureType::TAP) return true;
 
+    _imgDragLastX = -1;
+    _imgDragLastY = -1;
+    _imgPinching  = false;
+
+    if (_imgDidPanZoom) {
+        // Swallow the tap that follows a pan/pinch so HUD doesn't flicker
+        _imgDidPanZoom = false;
+        return true;
+    }
+
     if (_imgShowHud && ev.y < 60) {
         if (ev.x < 100) {
-            closeActiveNote();
-            _view  = View::LIST;
+            exitViewer();
+            return true;
+        }
+        if (ev.x >= 150 && ev.x < 210) {
+            // Zoom out
+            applyImageZoomAt(_imgZoom / 1.35f,
+                             BoardConfig::SCREEN_WIDTH * 0.5f,
+                             BoardConfig::SCREEN_HEIGHT * 0.5f);
+            _dirty = true;
+            return true;
+        }
+        if (ev.x >= 210 && ev.x < 270) {
+            // Zoom in
+            applyImageZoomAt(_imgZoom * 1.35f,
+                             BoardConfig::SCREEN_WIDTH * 0.5f,
+                             BoardConfig::SCREEN_HEIGHT * 0.5f);
             _dirty = true;
             return true;
         }
@@ -1172,7 +1820,24 @@ bool NotesApp::handleImageViewerTouch(const TouchEvent &ev) {
         }
     }
 
-    // Tap anywhere else toggles clean unobstructed full-bleed viewing
+    // Double-tap toggles 1x / 2.5x around tap point
+    const uint32_t now = millis();
+    if (now - _imgLastTapMs < 320 &&
+        abs(ev.x - _imgLastTapX) < 40 && abs(ev.y - _imgLastTapY) < 40) {
+        _imgLastTapMs = 0;
+        if (_imgZoom > 1.2f) {
+            applyImageZoomAt(1.0f, ev.x, ev.y);
+        } else {
+            applyImageZoomAt(2.5f, ev.x, ev.y);
+        }
+        _dirty = true;
+        return true;
+    }
+    _imgLastTapMs = now;
+    _imgLastTapX  = ev.x;
+    _imgLastTapY  = ev.y;
+
+    // Tap elsewhere toggles HUD
     _imgShowHud = !_imgShowHud;
     _dirty = true;
     return true;
@@ -1313,10 +1978,14 @@ void NotesApp::renderList(Canvas &c, const ColorTheme &theme) {
             c.fillChamferRect(18, ry, 374, 56, 7, dark);
             c.drawChamferRect(18, ry, 374, 56, 7, 1, dim);
 
-            // [TXT] or [IMG] badge
-            const char *tag = (m.type == NoteType::IMAGE) ? "IMG" : "TXT";
+            // [TXT] or [PIC] photo marker
+            const char *tag = (m.type == NoteType::IMAGE) ? "PIC" : "TXT";
             c.drawChamferRect(28, ry + 13, 52, 30, 4, 1, pri);
             c.drawTextCentered(54, ry + 21, tag, 2, pri, 1);
+            if (m.type == NoteType::IMAGE) {
+                // Small filled corner tick so photo notes read at a glance
+                c.fillRect(28, ry + 13, 8, 8, pri);
+            }
 
             // Truncate UTF-8 title cleanly to ~19 codepoints for scale=2
             char trunc[64];
@@ -1483,16 +2152,47 @@ void NotesApp::renderTextViewer(Canvas &c, const ColorTheme &theme) {
 void NotesApp::renderImageViewer(Canvas &c, const ColorTheme &theme) {
     const uint16_t pri  = Canvas::rgb(theme.primary);
     const uint16_t dim  = Canvas::rgbScaled(theme.primary, 80);
+    const uint16_t mid  = Canvas::rgbScaled(theme.primary, 160);
+
+    c.clear(0x0000);
 
     if (_imgBuf && _imgW > 0 && _imgH > 0) {
-        int dstX = (c.width() > _imgW) ? ((c.width() - _imgW) / 2) : 0;
-        int dstY0 = (_imgH < c.height()) ? ((c.height() - _imgH) / 2) : 0;
-        int rowsToDraw = (_imgH < c.height()) ? _imgH : c.height();
-
-        for (int y = 0; y < rowsToDraw; ++y) {
-            int srcY = _imgScrollY + y;
-            if (srcY < 0 || srcY >= _imgH) continue;
-            c.blitRgb565Row(dstX, dstY0 + y, _imgBuf + static_cast<size_t>(srcY) * _imgW, _imgW);
+        // Fast path: 1x unzoomed, image fits or scrolls vertically only
+        if (_imgZoom <= 1.001f && _imgW <= c.width()) {
+            int dstX = (c.width() > _imgW) ? ((c.width() - _imgW) / 2) : 0;
+            int srcY0 = static_cast<int>(_imgPanY + 0.5f);
+            int dstY0 = 0;
+            if (_imgH <= c.height()) {
+                dstY0 = (c.height() - _imgH) / 2;
+                srcY0 = 0;
+            }
+            int rowsToDraw = (_imgH < c.height()) ? _imgH : c.height();
+            for (int y = 0; y < rowsToDraw; ++y) {
+                int srcY = srcY0 + y;
+                if (srcY < 0 || srcY >= _imgH) continue;
+                c.blitRgb565Row(dstX, dstY0 + y, _imgBuf + static_cast<size_t>(srcY) * _imgW, _imgW);
+            }
+        } else {
+            // Nearest-neighbor zoom/pan into a scratch row
+            uint16_t row[410];
+            const int scrW = c.width();
+            const int scrH = c.height();
+            const float invZ = 1.0f / _imgZoom;
+            for (int y = 0; y < scrH; ++y) {
+                const float srcYf = (_imgPanY + static_cast<float>(y)) * invZ;
+                const int srcY = static_cast<int>(srcYf);
+                if (srcY < 0 || srcY >= _imgH) {
+                    memset(row, 0, sizeof(row));
+                    c.blitRgb565Row(0, y, row, scrW);
+                    continue;
+                }
+                const uint16_t *srcRow = _imgBuf + static_cast<size_t>(srcY) * _imgW;
+                for (int x = 0; x < scrW; ++x) {
+                    const int srcX = static_cast<int>((_imgPanX + static_cast<float>(x)) * invZ);
+                    row[x] = (srcX >= 0 && srcX < _imgW) ? srcRow[srcX] : 0;
+                }
+                c.blitRgb565Row(0, y, row, scrW);
+            }
         }
     }
 
@@ -1503,32 +2203,18 @@ void NotesApp::renderImageViewer(Canvas &c, const ColorTheme &theme) {
         c.drawChamferRect(12, 10, 82, 38, 5, 1, pri);
         c.drawTextCentered(53, 22, "BACK", 2, pri, 1);
 
-        char shortT[32];
-        size_t bi = 0;
-        int cps = 0;
-        const char *p = _activeTitle;
-        while (*p && cps < 15) {
-            size_t cl = utf8CharLen(static_cast<uint8_t>(*p));
-            if (bi + cl >= sizeof(shortT) - 1) break;
-            memcpy(shortT + bi, p, cl);
-            bi += cl;
-            p += cl;
-            ++cps;
-        }
-        shortT[bi] = '\0';
-        c.drawTextCentered(205, 22, shortT, 2, pri, 1);
+        c.drawChamferRect(150, 10, 54, 38, 5, 1, mid);
+        c.drawTextCentered(177, 22, "-", 2, pri, 1);
+        c.drawChamferRect(210, 10, 54, 38, 5, 1, mid);
+        c.drawTextCentered(237, 22, "+", 2, pri, 1);
 
         c.drawChamferRect(326, 10, 72, 38, 5, 1, pri);
         c.drawTextCentered(362, 22, "DEL", 2, pri, 1);
 
-        if (_imgH > c.height()) {
-            int maxS = _imgH - c.height();
-            int pct  = (maxS > 0) ? (_imgScrollY * 100 / maxS) : 0;
-            char scBuf[24];
-            snprintf(scBuf, sizeof(scBuf), "SWIPE %d%%", pct);
-            c.fillRect(130, 474, 150, 24, 0x0000);
-            c.drawTextCentered(205, 479, scBuf, 2, pri, 1);
-        }
+        char hud[28];
+        snprintf(hud, sizeof(hud), "%.1fX  PINCH/DRAG", static_cast<double>(_imgZoom));
+        c.fillRect(90, 474, 230, 24, 0x0000);
+        c.drawTextCentered(205, 479, hud, 2, pri, 1);
     }
 }
 

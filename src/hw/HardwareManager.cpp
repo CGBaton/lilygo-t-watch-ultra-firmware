@@ -581,6 +581,7 @@ bool HardwareManager::pollTouch(TouchEvent &outEvent) {
                 outEvent.y = _touchLastY;
                 outEvent.startX = _touchStartX;
                 outEvent.startY = _touchStartY;
+                outEvent.fingers = 1;
 
                 if (abs(dy) >= 48 && abs(dy) > (abs(dx) * 5) / 4) {
                     outEvent.type = (dy < 0) ? GestureType::SWIPE_UP : GestureType::SWIPE_DOWN;
@@ -596,6 +597,7 @@ bool HardwareManager::pollTouch(TouchEvent &outEvent) {
             outEvent.type = GestureType::RELEASE;
             outEvent.x = _touchLastX;
             outEvent.y = _touchLastY;
+            outEvent.fingers = 1;
             return true;
         }
         return false;
@@ -604,16 +606,24 @@ bool HardwareManager::pollTouch(TouchEvent &outEvent) {
     s_touchIrqFlag = false;
     _lastTouchPoll = now;
 
-    int16_t tx = 0;
-    int16_t ty = 0;
-    uint8_t touched = _touch.getPoint(&tx, &ty, 1);
+    int16_t txs[2] = {0, 0};
+    int16_t tys[2] = {0, 0};
+    uint8_t touched = _touch.getPoint(txs, tys, 2);
 
     if (touched > 0) {
-        if (tx < 0) tx = 0;
-        if (tx >= BoardConfig::SCREEN_WIDTH) tx = BoardConfig::SCREEN_WIDTH - 1;
-        if (ty < 0) ty = 0;
-        if (ty >= BoardConfig::SCREEN_HEIGHT) ty = BoardConfig::SCREEN_HEIGHT - 1;
+        auto clampTouch = [](int16_t &tx, int16_t &ty) {
+            if (tx < 0) tx = 0;
+            if (tx >= BoardConfig::SCREEN_WIDTH) tx = BoardConfig::SCREEN_WIDTH - 1;
+            if (ty < 0) ty = 0;
+            if (ty >= BoardConfig::SCREEN_HEIGHT) ty = BoardConfig::SCREEN_HEIGHT - 1;
+        };
+        clampTouch(txs[0], tys[0]);
+        if (touched >= 2) {
+            clampTouch(txs[1], tys[1]);
+        }
 
+        const int16_t tx = txs[0];
+        const int16_t ty = tys[0];
         _touchLastMs = now;
 
         if (_ignoreTouchUntilRelease) {
@@ -635,15 +645,34 @@ bool HardwareManager::pollTouch(TouchEvent &outEvent) {
             _touchLastY  = ty;
             _touchDownMs = now;
 
-            outEvent.type   = GestureType::DRAG;
-            outEvent.x      = tx;
-            outEvent.y      = ty;
-            outEvent.startX = _touchStartX;
-            outEvent.startY = _touchStartY;
+            outEvent.type    = GestureType::DRAG;
+            outEvent.x       = tx;
+            outEvent.y       = ty;
+            outEvent.startX  = _touchStartX;
+            outEvent.startY  = _touchStartY;
+            outEvent.fingers = touched >= 2 ? 2 : 1;
+            if (outEvent.fingers >= 2) {
+                outEvent.x2 = txs[1];
+                outEvent.y2 = tys[1];
+            }
             return true;
         } else {
             _touchLastX  = tx;
             _touchLastY  = ty;
+
+            outEvent.fingers = touched >= 2 ? 2 : 1;
+            if (outEvent.fingers >= 2) {
+                outEvent.x2 = txs[1];
+                outEvent.y2 = tys[1];
+                // Two-finger gestures: never promote to swipe (pinch/pan-zoom owns the stream)
+                _swipeFired     = true;
+                outEvent.type   = GestureType::DRAG;
+                outEvent.x      = tx;
+                outEvent.y      = ty;
+                outEvent.startX = _touchStartX;
+                outEvent.startY = _touchStartY;
+                return true;
+            }
 
             int16_t dx = tx - _touchStartX;
             int16_t dy = ty - _touchStartY;
@@ -655,6 +684,7 @@ bool HardwareManager::pollTouch(TouchEvent &outEvent) {
                 outEvent.y      = ty;
                 outEvent.startX = _touchStartX;
                 outEvent.startY = _touchStartY;
+                outEvent.fingers = 1;
                 return true;
             }
             if (!_swipeFired && abs(dx) >= 68 && abs(dx) > (abs(dy) * 4) / 3) {
@@ -664,14 +694,16 @@ bool HardwareManager::pollTouch(TouchEvent &outEvent) {
                 outEvent.y      = ty;
                 outEvent.startX = _touchStartX;
                 outEvent.startY = _touchStartY;
+                outEvent.fingers = 1;
                 return true;
             }
 
-            outEvent.type   = GestureType::DRAG;
-            outEvent.x      = tx;
-            outEvent.y      = ty;
-            outEvent.startX = _touchStartX;
-            outEvent.startY = _touchStartY;
+            outEvent.type    = GestureType::DRAG;
+            outEvent.x       = tx;
+            outEvent.y       = ty;
+            outEvent.startX  = _touchStartX;
+            outEvent.startY  = _touchStartY;
+            outEvent.fingers = 1;
             return true;
         }
     } else if (_touchActive) {
@@ -687,6 +719,7 @@ bool HardwareManager::pollTouch(TouchEvent &outEvent) {
         outEvent.y      = _touchLastY;
         outEvent.startX = _touchStartX;
         outEvent.startY = _touchStartY;
+        outEvent.fingers = 1;
 
         if (!_swipeFired) {
             int16_t dx = _touchLastX - _touchStartX;

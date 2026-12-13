@@ -27,6 +27,10 @@ struct TouchEvent {
     int16_t y = 0;
     int16_t startX = 0;
     int16_t startY = 0;
+    // Second finger (CST92xx supports 2). fingers==2 during pinch/pan-zoom.
+    int16_t x2 = 0;
+    int16_t y2 = 0;
+    uint8_t fingers = 0;
 };
 
 struct WatchTime {

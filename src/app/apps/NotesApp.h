@@ -24,6 +24,13 @@ public:
         IMAGE
     };
 
+    enum class UploadKind : uint8_t {
+        NONE = 0,
+        JPEG,
+        PNG,
+        RGB565
+    };
+
     struct NoteMeta {
         char id[20];
         char title[64];
@@ -121,6 +128,14 @@ private:
     void handleHttpAddImageDone();
     void handleHttpDelete();
     void handleHttpCaptiveRedirect();
+    bool finalizeImageUpload(const char *title);
+    bool decodeJpegFileToNote(const char *srcPath, const char *title, char *outId, size_t outIdLen);
+    bool decodePngFileToNote(const char *srcPath, const char *title, char *outId, size_t outIdLen);
+    bool writeRgb565Note(const char *title, const uint16_t *pixels, uint16_t w, uint16_t h,
+                         char *outId, size_t outIdLen);
+    void resetImageViewTransform();
+    void clampImagePan();
+    void applyImageZoomAt(float newZoom, float focusX, float focusY);
 
     // Text wrapping & UTF-8 helpers
     void rebuildWrappedLines();
@@ -181,7 +196,20 @@ private:
     uint16_t *_imgBuf        = nullptr; // PSRAM RGB565 wire-order pixels
     uint16_t _imgW           = 0;
     uint16_t _imgH           = 0;
-    int _imgScrollY          = 0;
+    float _imgZoom           = 1.0f;   // 1..4 display scale
+    float _imgPanX           = 0.0f;   // top-left of viewport in zoomed px
+    float _imgPanY           = 0.0f;
+    int16_t _imgDragLastX    = -1;
+    int16_t _imgDragLastY    = -1;
+    bool _imgPinching        = false;
+    float _imgPinchStartDist = 0.0f;
+    float _imgPinchStartZoom = 1.0f;
+    float _imgPinchFocusX    = 0.0f;
+    float _imgPinchFocusY    = 0.0f;
+    bool _imgDidPanZoom      = false;
+    uint32_t _imgLastTapMs   = 0;
+    int16_t _imgLastTapX     = 0;
+    int16_t _imgLastTapY     = 0;
     bool _imgShowHud         = true;
 
     // On-watch composer
@@ -198,10 +226,14 @@ private:
     int _lastClientCount     = -1;
     uint32_t _lastStatusMs   = 0;
 
-    // Streaming image upload state
+    // Streaming image upload state (JPEG/PNG → temp → .cgbimg)
     File _uploadFile;
     char _uploadId[20]       = {};
     bool _uploadOk           = false;
     uint32_t _uploadExpected = 0;
     uint32_t _uploadWritten  = 0;
+    UploadKind _uploadKind   = UploadKind::NONE;
+    uint16_t _uploadRgbW     = 0;
+    uint16_t _uploadRgbH     = 0;
+    char _uploadTitle[64]    = {};
 };
