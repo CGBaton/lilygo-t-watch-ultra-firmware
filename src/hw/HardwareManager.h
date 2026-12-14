@@ -183,7 +183,12 @@ private:
     WatchTime _softBaseTime;
     uint32_t _softBaseMs = 0;
 
-    // Battery telemetry cache
+    // Battery telemetry cache + smoothing (AXP2101 gauge jumps under SoftAP/load)
     BatteryInfo _battCache;
     uint32_t _lastBattPollMs = 0;
+    float    _battMvEma      = 0.0f;
+    float    _battPctEma     = -1.0f;
+    int      _battPctShown   = -1;
+    bool     _battSmoothInit = false;
+    uint8_t  _battBootSamples = 0;
 };

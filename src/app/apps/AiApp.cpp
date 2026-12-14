@@ -83,8 +83,8 @@ class AiBleRxCallbacks : public NimBLECharacteristicCallbacks {
 static AiBleServerCallbacks g_serverCb;
 static AiBleRxCallbacks g_rxCb;
 
-// SoftAP AI portal: type on phone (classroom) + poll watch keyboard Q.
-// Phone browser uses cellular for Wikipedia while SoftAP has no upstream.
+// SoftAP status page only. Cloud LLM needs internet — Xiaomi SoftAP has none.
+// Real answers: CGB AI APK SoftAP mode (mobile data → model, Wi‑Fi → watch POST).
 static const char kAiPortalHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -95,154 +95,45 @@ static const char kAiPortalHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 body{background:#000;color:#fff;font-family:ui-monospace,Menlo,Consolas,monospace;padding:16px 14px 36px;max-width:520px;margin:0 auto}
-.hdr{text-align:center;padding:6px 0 14px;border-bottom:1px solid #333;margin-bottom:14px}
+.hdr{text-align:center;padding:8px 0 16px;border-bottom:1px solid #333;margin-bottom:16px}
 .logo{font-size:28px;letter-spacing:.2em;font-weight:700}
-.sub{font-size:11px;color:#999;letter-spacing:.16em;margin-top:6px;text-transform:uppercase}
-.hint{font-size:12px;color:#aaa;line-height:1.45;border:1px solid #444;padding:10px 12px;margin-bottom:14px}
+.sub{font-size:11px;color:#999;letter-spacing:.14em;margin-top:8px;text-transform:uppercase}
+.hint{font-size:13px;color:#ccc;line-height:1.5;border:1px solid #555;padding:12px;margin-bottom:16px}
 .card{border:1px solid #fff;padding:14px;margin-bottom:14px}
 h2{font-size:12px;letter-spacing:.14em;margin-bottom:10px;text-transform:uppercase;border-bottom:1px solid #2a2a2a;padding-bottom:6px}
-label{display:block;font-size:11px;color:#aaa;margin:8px 0 6px;letter-spacing:.1em;text-transform:uppercase}
-textarea,input{width:100%;background:#000;color:#fff;border:1px solid #666;padding:12px;font:inherit;font-size:17px;outline:none}
-textarea{min-height:88px;resize:vertical}
-textarea:focus,input:focus{border-color:#fff}
-.btn{display:block;width:100%;margin-top:12px;background:#fff;color:#000;border:0;padding:14px;font:inherit;font-size:13px;font-weight:700;letter-spacing:.12em;text-transform:uppercase}
-.btn:disabled{opacity:.4}
-.ans{margin-top:10px;font-size:14px;line-height:1.45;white-space:pre-wrap;min-height:40px;color:#eee}
-.msg{margin-top:8px;font-size:12px;color:#9a9a9a;min-height:16px}
-.stat{font-size:11px;color:#888;margin-bottom:12px;letter-spacing:.08em}
-a{color:#fff}
+.stat{font-size:12px;color:#aaa;margin-bottom:12px}
+.pend{font-size:14px;line-height:1.45;min-height:48px;white-space:pre-wrap}
+.ok{color:#8f8}.bad{color:#c99}
 </style>
 </head>
 <body>
-<div class="hdr"><div class="logo">CGB AI</div><div class="sub">SoftAP · Wi‑Fi same as photos</div></div>
-<div class="hint">1) Join <b>CGB-WATCH</b> · 2) Open <a href="http://192.168.4.1/">192.168.4.1</a> in Chrome · 3) Type short topic (e.g. кровообращение). Phone uses mobile data for answers.</div>
+<div class="hdr"><div class="logo">CGB AI</div><div class="sub">CGB-WATCH · SoftAP</div></div>
+<div class="hint">Эта страница на Wi‑Fi часов <b>без интернета</b> (Xiaomi). Ответы нейросети делает приложение <b>CGB AI</b>: Wi‑Fi SoftAP + мобильные данные. Откройте AI на часах → APK → «Wi‑Fi SoftAP».</div>
 <div class="stat" id="st">…</div>
 <div class="card">
-  <h2>Ask on phone</h2>
-  <label for="q">Question (RU ok, short ok)</label>
-  <textarea id="q" placeholder="кровообращение / теорема Пифагора / 2+2" autocomplete="off"></textarea>
-  <button class="btn" id="ask" type="button">ASK</button>
-  <div class="msg" id="m"></div>
-  <div class="ans" id="a">Answer appears here</div>
-</div>
-<div class="card">
-  <h2>Watch keyboard queue</h2>
-  <div class="msg" id="pend">No pending question</div>
-  <button class="btn" id="ansPend" type="button">ANSWER WATCH Q</button>
+  <h2>Очередь с часов</h2>
+  <div class="pend" id="pend">Нет вопроса</div>
 </div>
 <script>
 const $=id=>document.getElementById(id);
-const UA='CgbAiPortal/1.0';
-function setMsg(t){$('m').textContent=t||'';}
-function setAns(t){$('a').textContent=t||'';}
-function esc(s){return encodeURIComponent(s||'');}
-
-async function wikiOpen(q){
-  const u='https://ru.wikipedia.org/w/api.php?action=opensearch&search='+esc(q)+'&limit=8&namespace=0&format=json&origin=*';
-  const r=await fetch(u,{headers:{'Accept':'application/json'}});
-  if(!r.ok) throw new Error('wiki open '+r.status);
-  const j=await r.json();
-  return (j&&j[1])||[];
-}
-function scoreTitle(q,t){
-  const a=(q||'').toLowerCase().replace(/\s+/g,' ').trim();
-  const b=(t||'').toLowerCase();
-  if(!a||!b) return 0;
-  if(b===a) return 100;
-  if(b.includes(a)) return 80;
-  if(a.includes(b)) return 70;
-  let hit=0; for(const w of a.split(' ')){ if(w.length>2 && b.includes(w)) hit++; }
-  return hit*18;
-}
-async function wikiExtract(title){
-  const u='https://ru.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&exchars=700&titles='+esc(title)+'&format=json&origin=*&redirects=1';
-  const r=await fetch(u,{headers:{'Accept':'application/json'}});
-  if(!r.ok) throw new Error('wiki ex '+r.status);
-  const j=await r.json();
-  const pages=j&&j.query&&j.query.pages; if(!pages) return null;
-  const k=Object.keys(pages)[0]; const p=pages[k];
-  if(!p||!p.extract) return null;
-  return (p.title||title)+': '+p.extract.trim();
-}
-async function pollinations(q){
-  const prompt='Ответь кратко по-русски (2-5 предложений) для школьника. Короткие темы и опечатки ок. Без markdown. Тема: '+q;
-  const u='https://text.pollinations.ai/'+esc(prompt);
-  const r=await fetch(u,{headers:{'Accept':'text/plain','User-Agent':UA}});
-  if(!r.ok) return null;
-  let t=(await r.text()||'').trim();
-  if(t.length<3) return null;
-  if(t.length>900) t=t.slice(0,900);
-  return t;
-}
-function localMath(q){
-  let s=(q||'').toLowerCase().replace(/[×÷−]/g,m=>({'×':'*','÷':'/','−':'-'}[m]));
-  s=s.replace(/сколько будет|чему равно|посчитай|вычисли/g,' ').replace(/[=?!]/g,' ').replace(/\s+/g,'');
-  if(!/^[0-9.+\-*/()]+$/.test(s)||!/[0-9]/.test(s)||!/[+\-*/]/.test(s)) return null;
-  try{ const v=Function('"use strict";return('+s+')')(); if(typeof v!=='number'||!isFinite(v)) return null;
-    return q.trim()+' = '+(Math.abs(v-Math.round(v))<1e-9?String(Math.round(v)):String(v));
-  }catch(e){return null;}
-}
-async function answerQuery(q){
-  q=(q||'').trim(); if(!q) throw new Error('empty');
-  const math=localMath(q); if(math) return math;
-  try{
-    const titles=await wikiOpen(q);
-    titles.sort((x,y)=>scoreTitle(q,y)-scoreTitle(q,x));
-    for(const t of titles.slice(0,5)){
-      const ex=await wikiExtract(t);
-      if(ex&&ex.length>20) return ex;
-    }
-  }catch(e){}
-  try{
-    const llm=await pollinations(q);
-    if(llm) return llm;
-  }catch(e){}
-  // Expand short topic
-  if(q.length<40){
-    try{
-      const titles=await wikiOpen('что такое '+q);
-      for(const t of titles.slice(0,4)){
-        const ex=await wikiExtract(t);
-        if(ex&&ex.length>20) return ex;
-      }
-    }catch(e){}
-  }
-  throw new Error('no answer');
-}
-async function postWatch(ans){
-  const fd=new FormData();
-  fd.append('answer',ans);
-  await fetch('/api/ai/answer',{method:'POST',body:fd});
-}
 async function refresh(){
   try{
     const r=await fetch('/api/ai/status'); const j=await r.json();
-    $('st').textContent='WIFI '+ (j.ssid||'CGB-WATCH')+' · clients '+j.clients+' · pending '+(j.pending?1:0);
+    $('st').textContent='CGB-WATCH · clients '+j.clients+(j.pending?' · pending':'');
+    $('st').className='stat '+(j.clients>0?'ok':'');
     if(j.pending&&j.query){
-      $('pend').textContent='Watch Q: '+j.query;
-    } else {
-      $('pend').textContent='No pending question from watch';
+      $('pend').textContent=j.query;
+      $('pend').className='pend ok';
+    }else{
+      $('pend').textContent='Нет вопроса — отправьте с часов или спросите в APK';
+      $('pend').className='pend';
     }
-  }catch(e){$('st').textContent='status err';}
+  }catch(e){
+    $('st').textContent='нет связи с часами';
+    $('st').className='stat bad';
+  }
 }
-$('ask').onclick=async()=>{
-  const q=$('q').value.trim(); if(!q){setMsg('Type a question');return;}
-  $('ask').disabled=true; setMsg('Searching…'); setAns('');
-  try{
-    const ans=await answerQuery(q);
-    setAns(ans); setMsg('OK — also sent to watch');
-    try{await postWatch(ans);}catch(e){}
-  }catch(e){ setMsg('Fail: '+(e.message||e)+' — keep mobile data ON'); }
-  $('ask').disabled=false; refresh();
-};
-$('ansPend').onclick=async()=>{
-  try{
-    const r=await fetch('/api/ai/pending'); const j=await r.json();
-    if(!j.pending||!j.query){setMsg('No watch question');return;}
-    $('q').value=j.query; $('ask').click();
-  }catch(e){setMsg('pending err');}
-};
-refresh(); setInterval(refresh,2000);
+refresh(); setInterval(refresh,1500);
 </script>
 </body></html>
 )rawliteral";
@@ -511,7 +402,7 @@ void AiApp::registerWebRoutes() {
 void AiApp::handleHttpCaptiveRedirect() {
     _web.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
     _web.sendHeader("Pragma", "no-cache");
-    _web.sendHeader("Location", "http://192.168.4.1/?v=ai1", true);
+    _web.sendHeader("Location", "http://192.168.4.1/?v=ai2", true);
     _web.send(302, "text/plain", "");
 }
 
@@ -806,6 +697,7 @@ void AiApp::startAsk(const char *query) {
         _pendingQuery[sizeof(_pendingQuery) - 1] = '\0';
         _pendingFresh = true;
         ++_pendingId;
+        snprintf(_status, sizeof(_status), "WAIT APK...");
         Serial.printf("[AI] SoftAP pending Q id=%u len=%u\n",
                       static_cast<unsigned>(_pendingId),
                       static_cast<unsigned>(strlen(query)));
@@ -917,10 +809,10 @@ void AiApp::pollIncoming() {
         }
     }
 
-    if (_awaitingAnswer && (millis() - _askStartedMs) > 60000) {
+    if (_awaitingAnswer && (millis() - _askStartedMs) > 90000) {
         _awaitingAnswer = false;
         snprintf(_answer, sizeof(_answer),
-                 "Timeout. Phone: join CGB-WATCH, open 192.168.4.1, tap ANSWER WATCH Q.");
+                 "Timeout. APK: Wi-Fi SoftAP + mobile data ON, then retry SEND.");
         _answerLen = strlen(_answer);
         strncpy(_source, "TIMEOUT", sizeof(_source) - 1);
         refreshStatus();

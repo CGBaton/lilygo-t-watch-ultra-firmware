@@ -156,14 +156,23 @@ public class MainActivity extends AppCompatActivity {
         });
 
         setStatus("Ожидание");
-        log("Класс: Wi‑Fi CGB-WATCH → SoftAP. Или Chrome http://192.168.4.1. BLE — запасной.");
+        log("Ответы LLM: APK SoftAP = Wi‑Fi CGB-WATCH + мобильные данные. Страница SoftAP без интернета.");
         bindCellularForAi();
     }
 
+    private ConnectivityManager cm() {
+        return (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+    }
+
+    /** Keep a cellular Network handle so SoftAP Wi‑Fi does not starve LLM HTTPS. */
     private void bindCellularForAi() {
-        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        ConnectivityManager cm = cm();
         if (cm == null) return;
         try {
+            if (cellCb != null) {
+                try { cm.unregisterNetworkCallback(cellCb); } catch (Exception ignored) {}
+                cellCb = null;
+            }
             NetworkRequest req = new NetworkRequest.Builder()
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                     .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
@@ -171,6 +180,7 @@ public class MainActivity extends AppCompatActivity {
             cellCb = new ConnectivityManager.NetworkCallback() {
                 @Override public void onAvailable(@NonNull Network network) {
                     cellularNetwork = network;
+                    ui.post(() -> log("LTE/мобильные: сеть готова"));
                 }
                 @Override public void onLost(@NonNull Network network) {
                     if (network.equals(cellularNetwork)) cellularNetwork = null;
@@ -182,16 +192,104 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    /** Wait until cellular Network is available (Xiaomi SoftAP often needs this). */
+    private boolean ensureCellular(long timeoutMs) {
+        if (cellularNetwork != null && networkHasInternet(cellularNetwork)) return true;
+        bindCellularForAi();
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            if (cellularNetwork != null) return true;
+            // Fallback: scan all networks for cellular+internet
+            Network found = findCellularNetwork();
+            if (found != null) {
+                cellularNetwork = found;
+                return true;
+            }
+            try { Thread.sleep(250); } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        Network found = findCellularNetwork();
+        if (found != null) {
+            cellularNetwork = found;
+            return true;
+        }
+        return cellularNetwork != null;
+    }
+
+    @Nullable
+    private Network findCellularNetwork() {
+        ConnectivityManager cm = cm();
+        if (cm == null) return null;
+        for (Network n : cm.getAllNetworks()) {
+            NetworkCapabilities caps = cm.getNetworkCapabilities(n);
+            if (caps == null) continue;
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                return n;
+            }
+        }
+        return null;
+    }
+
+    private boolean networkHasInternet(@Nullable Network n) {
+        if (n == null) return false;
+        ConnectivityManager cm = cm();
+        if (cm == null) return false;
+        NetworkCapabilities caps = cm.getNetworkCapabilities(n);
+        return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+    }
+
+    /** Pick Wi‑Fi Network that can reach watch SoftAP 192.168.4.1. */
+    @Nullable
+    private Network findWatchSoftApNetwork() {
+        ConnectivityManager cm = cm();
+        if (cm == null) return null;
+        if (softApNetwork != null && probeWatch(softApNetwork)) return softApNetwork;
+        for (Network n : cm.getAllNetworks()) {
+            NetworkCapabilities caps = cm.getNetworkCapabilities(n);
+            if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue;
+            if (probeWatch(n)) {
+                softApNetwork = n;
+                return n;
+            }
+        }
+        // Last resort: default connection (phone already on CGB-WATCH)
+        if (probeWatch(null)) return null;
+        return null;
+    }
+
+    private boolean probeWatch(@Nullable Network n) {
+        try {
+            URL u = new URL(SOFTAP_BASE + "/api/ai/status");
+            HttpURLConnection c = n != null
+                    ? (HttpURLConnection) n.openConnection(u)
+                    : (HttpURLConnection) u.openConnection();
+            c.setConnectTimeout(2500);
+            c.setReadTimeout(2500);
+            c.setRequestProperty("Accept", "application/json");
+            int code = c.getResponseCode();
+            InputStream is = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
+            String body = readStream(is);
+            c.disconnect();
+            return code >= 200 && code < 300 && body != null && body.contains("\"ok\"");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     private void startSoftApMode() {
         stopSoftApMode();
         disconnectBleOnly();
         softApMode = true;
         lastSoftApQid = -1;
-        setStatus("SoftAP: ищем CGB-WATCH…");
-        log("Подключите телефон к Wi‑Fi CGB-WATCH (откройте AI на часах).");
-        toast("Wi‑Fi → CGB-WATCH, мобильные данные ON");
+        setStatus("SoftAP: CGB-WATCH + LTE…");
+        log("Wi‑Fi → CGB-WATCH. LLM идёт через мобильные данные, ответ POST на часы.");
+        toast("Включите мобильные данные");
 
-        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        bindCellularForAi();
+        ConnectivityManager cm = cm();
         if (cm != null) {
             try {
                 NetworkRequest req = new NetworkRequest.Builder()
@@ -199,8 +297,13 @@ public class MainActivity extends AppCompatActivity {
                         .build();
                 softApCb = new ConnectivityManager.NetworkCallback() {
                     @Override public void onAvailable(@NonNull Network network) {
-                        softApNetwork = network;
-                        ui.post(() -> setStatus("SoftAP: Wi‑Fi OK → опрос часов"));
+                        // Accept only if it really is the watch portal
+                        net.execute(() -> {
+                            if (probeWatch(network)) {
+                                softApNetwork = network;
+                                ui.post(() -> setStatus("SoftAP: часы найдены"));
+                            }
+                        });
                     }
                     @Override public void onLost(@NonNull Network network) {
                         if (network.equals(softApNetwork)) softApNetwork = null;
@@ -211,6 +314,16 @@ public class MainActivity extends AppCompatActivity {
                 log("softap bind: " + e.getMessage());
             }
         }
+        net.execute(() -> {
+            boolean cell = ensureCellular(12000);
+            ui.post(() -> log(cell ? "Мобильный интернет: OK" : "НЕТ мобильных данных — LLM не заработает"));
+            if (!cell) {
+                ui.post(() -> {
+                    setStatus("Включите мобильные данные");
+                    toast("SoftAP без LTE = нет нейросети");
+                });
+            }
+        });
         ui.post(softApPollRunnable);
     }
 
@@ -221,22 +334,24 @@ public class MainActivity extends AppCompatActivity {
                 try {
                     pollSoftApOnce();
                 } catch (Exception e) {
-                    ui.post(() -> setStatus("SoftAP: " + truncate(e.getMessage(), 40)));
+                    ui.post(() -> setStatus("SoftAP: " + truncate(e.getMessage(), 48)));
                 }
-                if (softApMode) ui.postDelayed(softApPollRunnable, 1200);
+                if (softApMode) ui.postDelayed(softApPollRunnable, 1000);
             });
         }
     };
 
     private void pollSoftApOnce() throws Exception {
-        String ssid = currentWifiSsid();
-        if (ssid != null && !ssid.contains(WATCH_AP) && softApNetwork == null) {
-            ui.post(() -> setStatus("SoftAP: подключитесь к CGB-WATCH (сейчас " + ssid + ")"));
+        findWatchSoftApNetwork();
+        String body;
+        try {
+            body = softApGet(SOFTAP_BASE + "/api/ai/pending");
+        } catch (Exception e) {
+            ui.post(() -> setStatus("Нет часов 192.168.4.1 — откройте AI"));
             return;
         }
-        String body = softApGet(SOFTAP_BASE + "/api/ai/pending");
         if (body == null || body.isEmpty()) {
-            ui.post(() -> setStatus("SoftAP: нет ответа 192.168.4.1 — откройте AI на часах"));
+            ui.post(() -> setStatus("SoftAP: пустой ответ часов"));
             return;
         }
         JSONObject jo = new JSONObject(body);
@@ -244,32 +359,39 @@ public class MainActivity extends AppCompatActivity {
         long qid = jo.optLong("qid", 0);
         String query = jo.optString("query", "").trim();
         int clients = jo.optInt("clients", 0);
-        ui.post(() -> setStatus("SoftAP OK · clients " + clients + (pending ? " · Q!" : "")));
+        boolean cellOk = cellularNetwork != null || findCellularNetwork() != null;
+        ui.post(() -> setStatus("Часы OK · c" + clients
+                + (cellOk ? " · LTE" : " · NO LTE")
+                + (pending ? " · Q" : "")));
         if (!pending || query.isEmpty() || softApBusy) return;
-        if (qid == lastSoftApQid) return;
-        lastSoftApQid = qid;
+        if (qid == lastSoftApQid) return; // only skip after successful answer
         softApBusy = true;
         ui.post(() -> {
             askEdit.setText(query);
-            log("Watch Q: " + query);
-            setStatus("SoftAP: отвечаем…");
+            log("Watch Q#" + qid + ": " + query);
+            setStatus("LLM через LTE…");
         });
         try {
+            if (!ensureCellular(8000)) {
+                throw new Exception("нет мобильного интернета для LLM");
+            }
             String answer = askAi(query);
-            if (TextUtils.isEmpty(answer)) throw new Exception("пустой ответ");
+            if (TextUtils.isEmpty(answer)) throw new Exception("пустой ответ модели");
             String safe = sanitizeForWatch(answer);
             softApPostAnswer(safe);
+            lastSoftApQid = qid; // mark done only after POST OK
             ui.post(() -> {
                 answerText.setText(safe);
-                setStatus("SoftAP: ответ на часы");
+                setStatus("Ответ на часы OK");
                 log("A: " + truncate(safe, 200));
             });
         } catch (Exception e) {
             ui.post(() -> {
-                setStatus("SoftAP AI err");
+                setStatus("LLM err — повтор");
                 answerText.setText("Ошибка: " + e.getMessage());
                 log("E: " + e.getMessage());
             });
+            // do NOT set lastSoftApQid — retry next poll
         } finally {
             softApBusy = false;
         }
@@ -281,23 +403,25 @@ public class MainActivity extends AppCompatActivity {
             toast("Введите вопрос");
             return;
         }
-        setStatus("Спрашиваем…");
+        setStatus(softApMode ? "LLM через LTE…" : "Спрашиваем…");
         net.execute(() -> {
             try {
+                if (softApMode && !ensureCellular(8000)) {
+                    throw new Exception("нет мобильного интернета для LLM");
+                }
                 String answer = askAi(q);
                 if (TextUtils.isEmpty(answer)) throw new Exception("пустой ответ");
                 String safe = sanitizeForWatch(answer);
                 if (softApMode) {
-                    try { softApPostAnswer(safe); } catch (Exception e) {
-                        ui.post(() -> log("post watch: " + e.getMessage()));
-                    }
+                    findWatchSoftApNetwork();
+                    softApPostAnswer(safe);
                     try { softApPostAskMirror(q); } catch (Exception ignored) {}
                 } else if (connected && notifyReady) {
                     sendAnswerChunks(safe);
                 }
                 ui.post(() -> {
                     answerText.setText(safe);
-                    setStatus(softApMode ? "Ответ + SoftAP" : (connected ? "Ответ + BLE" : "Ответ (локально)"));
+                    setStatus(softApMode ? "Ответ + SoftAP" : (connected ? "Ответ + BLE" : "Ответ"));
                     log("A: " + truncate(safe, 200));
                 });
             } catch (Exception e) {
@@ -310,29 +434,12 @@ public class MainActivity extends AppCompatActivity {
         });
     }
 
-    @Nullable
-    private String currentWifiSsid() {
-        try {
-            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-            if (wm == null) return null;
-            WifiInfo info = wm.getConnectionInfo();
-            if (info == null) return null;
-            String s = info.getSSID();
-            if (s == null) return null;
-            return s.replace("\"", "");
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
     private String softApGet(String urlStr) throws Exception {
         URL u = new URL(urlStr);
-        HttpURLConnection c;
-        if (softApNetwork != null) {
-            c = (HttpURLConnection) softApNetwork.openConnection(u);
-        } else {
-            c = (HttpURLConnection) u.openConnection();
-        }
+        Network n = findWatchSoftApNetwork();
+        HttpURLConnection c = n != null
+                ? (HttpURLConnection) n.openConnection(u)
+                : (HttpURLConnection) u.openConnection();
         c.setConnectTimeout(4000);
         c.setReadTimeout(6000);
         c.setRequestProperty("Accept", "application/json");
@@ -354,14 +461,12 @@ public class MainActivity extends AppCompatActivity {
     private void softApPostForm(String urlStr, String key, String value) throws Exception {
         byte[] body = (key + "=" + URLEncoder.encode(value, "UTF-8")).getBytes(StandardCharsets.UTF_8);
         URL u = new URL(urlStr);
-        HttpURLConnection c;
-        if (softApNetwork != null) {
-            c = (HttpURLConnection) softApNetwork.openConnection(u);
-        } else {
-            c = (HttpURLConnection) u.openConnection();
-        }
+        Network n = findWatchSoftApNetwork();
+        HttpURLConnection c = n != null
+                ? (HttpURLConnection) n.openConnection(u)
+                : (HttpURLConnection) u.openConnection();
         c.setConnectTimeout(5000);
-        c.setReadTimeout(8000);
+        c.setReadTimeout(10000);
         c.setRequestMethod("POST");
         c.setDoOutput(true);
         c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
@@ -376,7 +481,7 @@ public class MainActivity extends AppCompatActivity {
         softApMode = false;
         softApBusy = false;
         ui.removeCallbacks(softApPollRunnable);
-        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        ConnectivityManager cm = cm();
         if (cm != null && softApCb != null) {
             try { cm.unregisterNetworkCallback(softApCb); } catch (Exception ignored) {}
             softApCb = null;
@@ -710,18 +815,18 @@ public class MainActivity extends AppCompatActivity {
 
     private String askAi(String query) throws Exception {
         String q = normalizeQuery(query);
-        SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
-        String key = sp.getString(KEY_OPENAI, "");
-        if (key != null && key.startsWith("sk-")) {
-            try {
-                String oai = askOpenAi(q, key);
-                if (!TextUtils.isEmpty(oai)) return oai;
-            } catch (Exception e) {
-                ui.post(() -> log("OpenAI: " + e.getMessage()));
+        if (softApMode) {
+            // SoftAP Wi‑Fi has no upstream: every HTTPS call must use cellular.
+            if (!ensureCellular(10000)) {
+                throw new Exception("нет LTE/мобильных данных — включите и повторите");
             }
+            ui.post(() -> log("AI via cellular Network"));
         }
 
-        // 1) Local arithmetic: "2+2", "15*12", "сколько будет 7-3"
+        SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+        String key = sp.getString(KEY_OPENAI, "");
+
+        // 0) Local math (no network)
         try {
             String math = tryLocalMath(q);
             if (!TextUtils.isEmpty(math)) {
@@ -732,7 +837,29 @@ public class MainActivity extends AppCompatActivity {
             ui.post(() -> log("math: " + e.getMessage()));
         }
 
-        // 2) Fuzzy Wikipedia first for short classroom topics (кровообращение etc.)
+        // 1) Neural net first (OpenAI key or free pollinations) — primary classroom path
+        if (key != null && key.startsWith("sk-")) {
+            try {
+                String oai = askOpenAi(q, key);
+                if (!TextUtils.isEmpty(oai)) {
+                    ui.post(() -> log("openai"));
+                    return oai;
+                }
+            } catch (Exception e) {
+                ui.post(() -> log("OpenAI: " + e.getMessage()));
+            }
+        }
+        try {
+            String llm = askPollinations(q);
+            if (!TextUtils.isEmpty(llm)) {
+                ui.post(() -> log("pollinations LLM"));
+                return llm;
+            }
+        } catch (Exception e) {
+            ui.post(() -> log("LLM: " + e.getMessage()));
+        }
+
+        // 2) Wikipedia / DDG fallbacks (also via cellular in SoftAP mode)
         try {
             String wiki = askWikipediaFuzzy("ru", q, 700);
             if (!TextUtils.isEmpty(wiki) && !looksLikeBiography(wiki)) {
@@ -742,19 +869,6 @@ public class MainActivity extends AppCompatActivity {
         } catch (Exception e) {
             ui.post(() -> log("WikiF: " + e.getMessage()));
         }
-
-        // 3) Free LLM — short messy RU OK
-        try {
-            String llm = askPollinations(q);
-            if (!TextUtils.isEmpty(llm)) {
-                ui.post(() -> log("pollinations"));
-                return llm;
-            }
-        } catch (Exception e) {
-            ui.post(() -> log("LLM: " + e.getMessage()));
-        }
-
-        // 4) Theorem/formula-focused Wikipedia
         if (looksLikeFormulaOrTheorem(q)) {
             try {
                 String fact = askWikipediaFormula(q);
@@ -766,8 +880,6 @@ public class MainActivity extends AppCompatActivity {
                 ui.post(() -> log("wikiF: " + e.getMessage()));
             }
         }
-
-        // 5) DuckDuckGo Instant Answer
         try {
             String ddg = askDuckDuckGo(q);
             if (!TextUtils.isEmpty(ddg) && !looksLikeBiography(ddg)) {
@@ -777,8 +889,6 @@ public class MainActivity extends AppCompatActivity {
         } catch (Exception e) {
             ui.post(() -> log("DDG: " + e.getMessage()));
         }
-
-        // 6) Expand short topic + retry wiki
         if (q.length() < 48) {
             try {
                 String wiki2 = askWikipediaFuzzy("ru", "что такое " + q, 700);
@@ -788,8 +898,7 @@ public class MainActivity extends AppCompatActivity {
             }
         }
 
-        return "Не нашёл краткий ответ по «" + truncate(q, 40)
-                + "». Проверьте мобильный интернет или добавьте OpenAI ключ.";
+        throw new Exception("модель не ответила — LTE/ключ API");
     }
 
     /** Trim / collapse spaces; keep Cyrillic typos as-is for fuzzy wiki. */
@@ -993,26 +1102,74 @@ public class MainActivity extends AppCompatActivity {
         return Double.parseDouble(mathSrc.substring(start, mathPos));
     }
 
-    /** Free text LLM via pollinations.ai (no API key). May 402 under load — then null. */
+    /** Free text LLM via pollinations.ai (no API key). Uses cellular in SoftAP mode. */
     private String askPollinations(String query) throws Exception {
-        String prompt = "Ответь кратко по-русски (2-5 предложений) для школьника. "
-                + "Короткие темы и опечатки нормальны — угадай тему (например кровообращение). "
-                + "Если теорема/формула — формулировка без биографии. Арифметика — только результат. Без markdown.\nТема: " + query;
+        String prompt = "Кратко по-русски 2-5 предложений для школы. Опечатки ок. Без markdown. Тема: " + query;
+        // Prefer OpenAI-compatible POST (more reliable than huge GET URLs with Cyrillic)
+        try {
+            String post = askPollinationsPost(prompt);
+            if (!TextUtils.isEmpty(post)) return cleanupLlm(post);
+        } catch (Exception e) {
+            ui.post(() -> log("LLM POST: " + e.getMessage()));
+        }
         String url = "https://text.pollinations.ai/" + URLEncoder.encode(prompt, "UTF-8");
         URL u = new URL(url);
         HttpURLConnection c = openAiHttp(u);
-        c.setConnectTimeout(10000);
-        c.setReadTimeout(35000);
-        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.5 (Android; SoftAP)");
+        c.setConnectTimeout(12000);
+        c.setReadTimeout(40000);
+        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.5.1 (Android; SoftAP+LTE)");
         c.setRequestProperty("Accept", "text/plain");
         int code = c.getResponseCode();
         InputStream is = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
         String body = readStream(is);
         if (code == 402 || code == 429) return null;
         if (code < 200 || code >= 300) throw new Exception("LLM HTTP " + code);
-        body = body == null ? "" : body.trim();
+        return cleanupLlm(body);
+    }
+
+    private String askPollinationsPost(String prompt) throws Exception {
+        URL u = new URL("https://text.pollinations.ai/openai");
+        HttpURLConnection c = openAiHttp(u);
+        c.setConnectTimeout(12000);
+        c.setReadTimeout(40000);
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+        c.setRequestProperty("Accept", "application/json, text/plain");
+        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.5.1");
+        JSONObject req = new JSONObject();
+        req.put("model", "openai");
+        JSONArray messages = new JSONArray();
+        messages.put(new JSONObject().put("role", "user").put("content", prompt));
+        req.put("messages", messages);
+        byte[] payload = req.toString().getBytes(StandardCharsets.UTF_8);
+        try (OutputStream os = c.getOutputStream()) {
+            os.write(payload);
+        }
+        int code = c.getResponseCode();
+        InputStream is = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
+        String resp = readStream(is);
+        if (code == 402 || code == 429) return null;
+        if (code < 200 || code >= 300) throw new Exception("LLM POST HTTP " + code);
+        if (resp == null || resp.isEmpty()) return null;
+        // JSON chat completion or plain text
+        String trim = resp.trim();
+        if (trim.startsWith("{")) {
+            JSONObject jo = new JSONObject(trim);
+            JSONArray choices = jo.optJSONArray("choices");
+            if (choices != null && choices.length() > 0) {
+                JSONObject msg = choices.getJSONObject(0).optJSONObject("message");
+                if (msg != null) return msg.optString("content", "").trim();
+            }
+            return null;
+        }
+        return trim;
+    }
+
+    private static String cleanupLlm(String body) {
+        if (body == null) return null;
+        body = body.trim();
         if (body.length() < 1) return null;
-        // Strip latex delimiters for watch font
         body = body.replace("\\(", "").replace("\\)", "").replace("\\[", "").replace("\\]", "");
         body = body.replaceAll("\\\\frac\\s*\\{([^}]*)\\}\\s*\\{([^}]*)\\}", "($1)/($2)");
         body = body.replace("\\times", "*").replace("\\cdot", "*").replace("\\ne", "!=");
@@ -1113,7 +1270,14 @@ public class MainActivity extends AppCompatActivity {
         return null;
     }
 
+    /** Internet HTTPS: force cellular while SoftAP mode (watch Wi‑Fi has no upstream). */
     private HttpURLConnection openAiHttp(URL u) throws Exception {
+        if (softApMode) {
+            if (!ensureCellular(5000) || cellularNetwork == null) {
+                throw new Exception("нет cellular для HTTPS");
+            }
+            return (HttpURLConnection) cellularNetwork.openConnection(u);
+        }
         if (cellularNetwork != null) return (HttpURLConnection) cellularNetwork.openConnection(u);
         return (HttpURLConnection) u.openConnection();
     }
@@ -1159,13 +1323,7 @@ public class MainActivity extends AppCompatActivity {
 
     private String httpGetInternal(String urlStr, boolean throwOnHttpError) throws Exception {
         URL u = new URL(urlStr);
-        // Prefer cellular while SoftAP has no upstream internet.
-        HttpURLConnection c;
-        if (cellularNetwork != null) {
-            c = (HttpURLConnection) cellularNetwork.openConnection(u);
-        } else {
-            c = (HttpURLConnection) u.openConnection();
-        }
+        HttpURLConnection c = openAiHttp(u);
         c.setConnectTimeout(12000);
         c.setReadTimeout(18000);
         c.setInstanceFollowRedirects(true);

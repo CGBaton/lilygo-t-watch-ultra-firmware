@@ -532,7 +532,8 @@ void HardwareManager::update() {
     }
     _bootBtnPrev = btnState;
 
-    if (now - _lastBattPollMs >= 2000) {
+    // 2.5s poll: enough for smooth %, avoids chasing SoftAP TX voltage dips every frame.
+    if (now - _lastBattPollMs >= 2500) {
         _lastBattPollMs = now;
         updateBatteryCache();
     }
@@ -873,6 +874,30 @@ void HardwareManager::applyUtcEpochToRtc(int64_t utcEpoch, int8_t tzOffsetHours)
                   wt.year, wt.month, wt.day, wt.hour, wt.minute, wt.second, tzOffsetHours);
 }
 
+namespace {
+
+// LiPo open-circuit-ish curve for AXP2101 on T-Watch Ultra (single cell 4.2V).
+// Avoids crude linear (mv-3300)/880 which nosedives under SoftAP/Wi‑Fi load sag.
+static int lipoMvToPercent(uint16_t mv) {
+    static const uint16_t tableMv[]  = {3300, 3400, 3500, 3600, 3700, 3800, 3900, 4000, 4100, 4200};
+    static const uint8_t  tablePct[] = {0,    5,    12,   22,   35,   50,   65,   78,   90,   100};
+    static const int n = 10;
+    if (mv <= tableMv[0]) return 0;
+    if (mv >= tableMv[n - 1]) return 100;
+    for (int i = 1; i < n; ++i) {
+        if (mv <= tableMv[i]) {
+            const int mv0 = tableMv[i - 1];
+            const int mv1 = tableMv[i];
+            const int p0  = tablePct[i - 1];
+            const int p1  = tablePct[i];
+            return p0 + (p1 - p0) * (static_cast<int>(mv) - mv0) / (mv1 - mv0);
+        }
+    }
+    return 100;
+}
+
+} // namespace
+
 void HardwareManager::updateBatteryCache() {
     if (!_pmuOk) {
         return;
@@ -880,18 +905,94 @@ void HardwareManager::updateBatteryCache() {
     _battCache.battConnected = _pmu.isBatteryConnect();
     _battCache.charging      = _pmu.isCharging();
     _battCache.vbusPresent   = _pmu.isVbusIn();
-    _battCache.mv            = _pmu.getBattVoltage();
     _battCache.vbusMv        = _pmu.getVbusVoltage();
     _battCache.sysMv         = _pmu.getSystemVoltage();
-    _battCache.percent       = _pmu.getBatteryPercent();
     _battCache.dieTempC      = _pmu.getTemperature();
 
-    if (_battCache.percent < 0 && _battCache.mv > 3000) {
-        int pct = (static_cast<int>(_battCache.mv) - 3300) * 100 / 880;
-        if (pct < 0) pct = 0;
-        if (pct > 100) pct = 100;
-        _battCache.percent = pct;
+    uint16_t rawMv = _pmu.getBattVoltage();
+    // Reject absurd ADC spikes (common right after flash / rail switch).
+    if (rawMv < 2800 || rawMv > 4500) {
+        if (_battSmoothInit) {
+            _battCache.mv = static_cast<uint16_t>(_battMvEma + 0.5f);
+            _battCache.percent = _battPctShown >= 0 ? _battPctShown : static_cast<int>(_battPctEma + 0.5f);
+        }
+        return;
     }
+
+    // EMA on voltage — kills SoftAP TX sag / charge IR bounce.
+    constexpr float kMvAlpha = 0.18f;
+    if (!_battSmoothInit) {
+        _battMvEma = static_cast<float>(rawMv);
+        _battSmoothInit = true;
+    } else {
+        _battMvEma += kMvAlpha * (static_cast<float>(rawMv) - _battMvEma);
+    }
+    _battCache.mv = static_cast<uint16_t>(_battMvEma + 0.5f);
+
+    int pctVolt = lipoMvToPercent(_battCache.mv);
+    // While charging, terminal voltage reads high — nudge curve down slightly
+    // so % doesn't jump 80→100 then crash when unplugged.
+    if (_battCache.charging && pctVolt > 3) {
+        pctVolt -= 3;
+        if (pctVolt < 0) pctVolt = 0;
+    }
+
+    int pctGauge = _pmu.getBatteryPercent();
+    int pctRaw = pctVolt;
+    // Blend gauge only when it agrees roughly with voltage (AXP gauge can be wild).
+    if (pctGauge >= 0 && pctGauge <= 100) {
+        int diff = pctGauge - pctVolt;
+        if (diff < 0) diff = -diff;
+        if (diff <= 18) {
+            pctRaw = (pctVolt * 3 + pctGauge) / 4;
+        }
+    }
+
+    // Boot: collect a few samples before committing UI % (avoids post-flash jump).
+    if (_battBootSamples < 4) {
+        ++_battBootSamples;
+        if (_battPctEma < 0.0f) {
+            _battPctEma = static_cast<float>(pctRaw);
+        } else {
+            _battPctEma = 0.5f * _battPctEma + 0.5f * static_cast<float>(pctRaw);
+        }
+        _battPctShown = static_cast<int>(_battPctEma + 0.5f);
+        _battCache.percent = _battPctShown;
+        return;
+    }
+
+    // Slow EMA + one-way rate limit: discharge can't drop >1%/poll, charge >1%/poll.
+    constexpr float kPctAlpha = 0.22f;
+    if (_battPctEma < 0.0f) {
+        _battPctEma = static_cast<float>(pctRaw);
+    } else {
+        _battPctEma += kPctAlpha * (static_cast<float>(pctRaw) - _battPctEma);
+    }
+    int target = static_cast<int>(_battPctEma + 0.5f);
+    if (target < 0) target = 0;
+    if (target > 100) target = 100;
+
+    if (_battPctShown < 0) {
+        _battPctShown = target;
+    } else if (_battCache.charging || _battCache.vbusPresent) {
+        if (target > _battPctShown) {
+            _battPctShown += (target - _battPctShown > 1) ? 1 : (target - _battPctShown);
+        } else if (target < _battPctShown - 2) {
+            // Allow tiny droop while charging only if sustained (noise)
+            // but never freefall.
+            _battPctShown -= 1;
+        }
+    } else {
+        // Discharging: monotonic-ish — allow +1 recovery from sag, -1 per 2s poll.
+        if (target < _battPctShown) {
+            _battPctShown -= 1;
+        } else if (target > _battPctShown) {
+            _battPctShown += 1;
+        }
+    }
+    if (_battPctShown < 0) _battPctShown = 0;
+    if (_battPctShown > 100) _battPctShown = 100;
+    _battCache.percent = _battPctShown;
 }
 
 BatteryInfo HardwareManager::getBatteryInfo() {
