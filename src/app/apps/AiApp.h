@@ -5,12 +5,13 @@
 #include "../ThemeManager.h"
 
 #include <WebServer.h>
+#include <WiFiUdp.h>
 #include <stdint.h>
 #include <stddef.h>
 
-// Classroom AI: SoftAP Chrome only (same SSID as Notes: CGB-WATCH / 192.168.4.1).
-// No captive DNS hijack — Android must mark Wi‑Fi "no internet" and keep LTE for LLM.
-// BLE optional fallback.
+// Classroom AI: SoftAP Chrome (CGB-WATCH / 192.168.4.1).
+// Selective captive DNS only (connectivitycheck* → SoftAP). Never wildcard * for WAN/LLM.
+// Captive sheet opens portal; Chrome fetch uses LTE for the model.
 class AiApp {
 public:
     static constexpr size_t MAX_QUERY  = 160;
@@ -60,8 +61,12 @@ private:
     void handleHttpPending();
     void handleHttpAnswer();
     void handleHttpAskPhone();
-    void handleHttpNoInternetProbe(); // fail captive checks → keep phone LTE
-    void softApPreferPhoneLte();
+    void handleHttpCaptiveSheet(); // 200 HTML → Xiaomi login sheet (not 204)
+    void softApSetupDnsForCaptiveOnly();
+    bool startSelectiveDns();
+    void stopSelectiveDns();
+    void pumpSelectiveDns();
+    static bool dnsNameIsCaptive(const char *nameLower);
     void pumpSoftAp();
 
     void startBle();
@@ -105,11 +110,13 @@ private:
     char     _status[48] = "WIFI OFF";
     char     _source[24] = {};
 
-    // SoftAP portal
+    // SoftAP portal + selective captive DNS (UDP/53)
     bool     _portalActive = false;
     int      _lastClientCount = -1;
     uint32_t _lastStatusMs = 0;
     WebServer _web{80};
+    WiFiUDP  _dnsUdp;
+    bool     _dnsActive = false;
     char     _pendingQuery[MAX_QUERY] = {};
     bool     _pendingFresh = false;
     uint32_t _pendingId = 0;

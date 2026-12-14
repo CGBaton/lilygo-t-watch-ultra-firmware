@@ -85,9 +85,25 @@ class AiBleRxCallbacks : public NimBLECharacteristicCallbacks {
 static AiBleServerCallbacks g_serverCb;
 static AiBleRxCallbacks g_rxCb;
 
-// SoftAP Chrome portal = ONLY classroom AI path (same SSID as photo notes).
-// Critical: do NOT captive-DNS-hijack (* → 192.168.4.1). That made Chrome resolve
-// pollinations.ai to the watch and blocked LTE. SoftAP is local-only; WAN = mobile data.
+// SoftAP Chrome portal. Selective captive DNS only — never * → SoftAP for LLM hosts.
+static const char kCaptiveSheetHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
+<html lang="ru"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="0;url=http://192.168.4.1/">
+<title>CGB AI</title>
+<style>
+body{background:#000;color:#fff;font-family:monospace;padding:24px;text-align:center}
+a{display:block;margin:14px 0;padding:16px;background:#fff;color:#000;text-decoration:none;font-weight:700;letter-spacing:.08em}
+.s{margin-top:18px;font-size:12px;color:#aaa;line-height:1.4}
+</style></head><body>
+<p>CGB AI</p>
+<a href="intent://192.168.4.1/#Intent;scheme=http;package=com.android.chrome;end">OPEN IN CHROME</a>
+<a href="http://192.168.4.1/">http://192.168.4.1/</a>
+<p class="s">Wi‑Fi «без интернета» — нормально. Модель через мобильные данные.</p>
+</body></html>
+)rawliteral";
+
 static const char kAiPortalHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -120,8 +136,8 @@ textarea:focus{border-color:#fff}
 </head>
 <body>
 <div class="hdr"><div class="logo">CGB AI</div><div class="sub">SoftAP · Chrome</div></div>
-<div class="hint">Wi‑Fi <b>CGB-WATCH</b> · вручную в <b>Chrome</b>: <a href="http://192.168.4.1/">http://192.168.4.1/</a>. Статус «без интернета» на Wi‑Fi — <b>нормально</b>: модель идёт через <b>мобильные данные</b>.</div>
-<div class="tip" id="tip">Модель недоступна. Мобильные данные ON. Xiaomi: умный выбор сети / не запрещать интернет при Wi‑Fi без сети. Откройте именно http://192.168.4.1/ в Chrome.</div>
+<div class="hint">Wi‑Fi <b>CGB-WATCH</b> · <a id="aChrome" href="intent://192.168.4.1/#Intent;scheme=http;package=com.android.chrome;end">OPEN IN CHROME</a> · <a href="http://192.168.4.1/">192.168.4.1</a>. «Без интернета» на Wi‑Fi — нормально (LTE = модель).</div>
+<div class="tip" id="tip">Модель недоступна. Мобильные данные ON · умный выбор сети. Откройте в Chrome: http://192.168.4.1/</div>
 <div class="stat" id="st">…</div>
 <div class="card">
   <h2>Вопрос</h2>
@@ -434,8 +450,8 @@ void AiApp::refreshStatus() {
     }
     if (_portalActive) {
         int n = WiFi.softAPgetStationNum();
-        if (n > 0) snprintf(_status, sizeof(_status), "WIFI %d PHONE", n);
-        else snprintf(_status, sizeof(_status), "WIFI WAIT");
+        if (n > 0) snprintf(_status, sizeof(_status), "192.168.4.1 ·%d", n);
+        else snprintf(_status, sizeof(_status), "192.168.4.1");
         return;
     }
     if (_bleConnected) {
@@ -449,9 +465,10 @@ void AiApp::refreshStatus() {
     snprintf(_status, sizeof(_status), "RADIO OFF");
 }
 
-void AiApp::softApPreferPhoneLte() {
-    // SoftAP must look like a local-only LAN so Android keeps LTE for WAN.
-    // Clear AP DNS so DHCP does not force the phone to resolve LLM hosts via SoftAP.
+void AiApp::softApSetupDnsForCaptiveOnly() {
+    // Advertise SoftAP as DHCP DNS so captive probes hit our selective resolver.
+    // Selective DNS answers ONLY captive hostnames; WAN/LLM names get NXDOMAIN
+    // so the phone falls back to LTE DNS while SoftAP stays local.
     esp_netif_t *ap = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
     if (!ap) {
         Serial.println("[AI] SoftAP netif WIFI_AP_DEF missing");
@@ -459,11 +476,138 @@ void AiApp::softApPreferPhoneLte() {
     }
     esp_netif_dns_info_t dns = {};
     dns.ip.type = ESP_IPADDR_TYPE_V4;
-    dns.ip.u_addr.ip4.addr = 0; // 0.0.0.0 — do not advertise SoftAP as resolver
+    dns.ip.u_addr.ip4.addr = static_cast<uint32_t>(IPAddress(192, 168, 4, 1));
     esp_err_t e1 = esp_netif_set_dns_info(ap, ESP_NETIF_DNS_MAIN, &dns);
-    esp_err_t e2 = esp_netif_set_dns_info(ap, ESP_NETIF_DNS_BACKUP, &dns);
-    Serial.printf("[AI] SoftAP DNS clear main=%d backup=%d (LTE for WAN)\n",
-                  static_cast<int>(e1), static_cast<int>(e2));
+    Serial.printf("[AI] SoftAP DHCP DNS=192.168.4.1 (selective) err=%d\n", static_cast<int>(e1));
+}
+
+bool AiApp::dnsNameIsCaptive(const char *nameLower) {
+    if (!nameLower || !nameLower[0]) return false;
+    // Exact / suffix match for OS captive portal detectors only — never "*.ai" / LLM hosts.
+    static const char *kHosts[] = {
+        "connectivitycheck.gstatic.com",
+        "connectivitycheck.android.com",
+        "www.gstatic.com",
+        "clients3.google.com",
+        "captive.apple.com",
+        "www.msftconnecttest.com",
+        "msftconnecttest.com",
+        "dns.msftncsi.com",
+        "www.msftncsi.com",
+        "detectportal.firefox.com",
+        "network-test.debian.org",
+        nullptr
+    };
+    for (int i = 0; kHosts[i]; ++i) {
+        if (strcmp(nameLower, kHosts[i]) == 0) return true;
+    }
+    // Android sometimes queries connectivitycheck.*.gstatic.com variants
+    if (strstr(nameLower, "connectivitycheck") != nullptr &&
+        strstr(nameLower, "gstatic.com") != nullptr) {
+        return true;
+    }
+    if (strstr(nameLower, "captive.apple.com") != nullptr) return true;
+    if (strstr(nameLower, "msftconnecttest.com") != nullptr) return true;
+    return false;
+}
+
+bool AiApp::startSelectiveDns() {
+    if (_dnsActive) return true;
+    if (!_dnsUdp.begin(53)) {
+        Serial.println("[AI] selective DNS bind :53 FAILED");
+        return false;
+    }
+    _dnsActive = true;
+    Serial.println("[AI] selective DNS on :53 (captive hosts only)");
+    return true;
+}
+
+void AiApp::stopSelectiveDns() {
+    if (!_dnsActive) return;
+    _dnsUdp.stop();
+    _dnsActive = false;
+}
+
+void AiApp::pumpSelectiveDns() {
+    if (!_dnsActive) return;
+    int packetSize = _dnsUdp.parsePacket();
+    if (packetSize < 12) return;
+    if (packetSize > 512) packetSize = 512;
+
+    uint8_t buf[512];
+    int len = _dnsUdp.read(buf, packetSize);
+    if (len < 12) return;
+
+    // Parse QNAME starting at offset 12
+    char name[128];
+    size_t ni = 0;
+    int pos = 12;
+    while (pos < len) {
+        uint8_t lab = buf[pos++];
+        if (lab == 0) break;
+        if ((lab & 0xC0) == 0xC0) { // compression pointer — unusual in queries
+            pos++;
+            break;
+        }
+        if (pos + lab > len || ni + lab + 1 >= sizeof(name)) return;
+        if (ni > 0) name[ni++] = '.';
+        memcpy(name + ni, buf + pos, lab);
+        ni += lab;
+        pos += lab;
+    }
+    name[ni] = '\0';
+    for (size_t i = 0; i < ni; ++i) {
+        if (name[i] >= 'A' && name[i] <= 'Z') name[i] = static_cast<char>(name[i] - 'A' + 'a');
+    }
+
+    const bool captive = dnsNameIsCaptive(name);
+    uint8_t resp[512];
+    if (len > static_cast<int>(sizeof(resp))) return;
+    memcpy(resp, buf, len);
+    // Flags: QR=1, AA=1, copy RD from query
+    resp[2] = static_cast<uint8_t>(0x84 | (buf[2] & 0x01));
+    if (captive) {
+        resp[3] = 0x80; // RA=1, RCODE=NoError
+        resp[6] = 0;
+        resp[7] = 1; // ANCOUNT
+        resp[8] = 0;
+        resp[9] = 0;
+        resp[10] = 0;
+        resp[11] = 0;
+        int out = len;
+        if (out + 16 > static_cast<int>(sizeof(resp))) return;
+        resp[out++] = 0xC0;
+        resp[out++] = 0x0C;
+        resp[out++] = 0x00;
+        resp[out++] = 0x01; // TYPE A
+        resp[out++] = 0x00;
+        resp[out++] = 0x01; // CLASS IN
+        resp[out++] = 0x00;
+        resp[out++] = 0x00;
+        resp[out++] = 0x00;
+        resp[out++] = 30;
+        resp[out++] = 0x00;
+        resp[out++] = 0x04;
+        resp[out++] = 192;
+        resp[out++] = 168;
+        resp[out++] = 4;
+        resp[out++] = 1;
+        _dnsUdp.beginPacket(_dnsUdp.remoteIP(), _dnsUdp.remotePort());
+        _dnsUdp.write(resp, out);
+        _dnsUdp.endPacket();
+    } else {
+        // NXDOMAIN — pollinations/wiki must NOT resolve to SoftAP (LTE DNS next)
+        resp[3] = 0x83; // RA + NXDOMAIN
+        resp[6] = 0;
+        resp[7] = 0;
+        resp[8] = 0;
+        resp[9] = 0;
+        resp[10] = 0;
+        resp[11] = 0;
+        _dnsUdp.beginPacket(_dnsUdp.remoteIP(), _dnsUdp.remotePort());
+        _dnsUdp.write(resp, len);
+        _dnsUdp.endPacket();
+    }
 }
 
 bool AiApp::startSoftAp() {
@@ -483,7 +627,6 @@ bool AiApp::startSoftAp() {
 
     IPAddress ip(192, 168, 4, 1);
     IPAddress mask(255, 255, 255, 0);
-    // Gateway = SoftAP IP (local only). No wildcard DNS — that killed LTE for HTTPS.
     WiFi.softAPConfig(ip, ip, mask);
     bool apOk = WiFi.softAP(AP_SSID, nullptr, 6, 0, 4);
     if (!apOk) {
@@ -492,7 +635,8 @@ bool AiApp::startSoftAp() {
         return false;
     }
 
-    softApPreferPhoneLte();
+    softApSetupDnsForCaptiveOnly();
+    startSelectiveDns();
     registerWebRoutes();
     _web.begin();
 
@@ -502,7 +646,7 @@ bool AiApp::startSoftAp() {
     _lastStatusMs = millis();
     refreshStatus();
     _dirty = true;
-    Serial.printf("[AI] SoftAP ACTIVE SSID=%s IP=%s (no captive DNS) heap=%u\n",
+    Serial.printf("[AI] SoftAP ACTIVE SSID=%s IP=%s selective-DNS heap=%u\n",
                   AP_SSID, WiFi.softAPIP().toString().c_str(),
                   static_cast<unsigned>(ESP.getFreeHeap()));
     return true;
@@ -511,6 +655,7 @@ bool AiApp::startSoftAp() {
 void AiApp::stopSoftAp() {
     if (!_portalActive) return;
     _web.stop();
+    stopSelectiveDns();
     WiFi.softAPdisconnect(true);
     WiFi.mode(WIFI_OFF);
     _portalActive = false;
@@ -527,25 +672,27 @@ void AiApp::registerWebRoutes() {
     _web.on("/api/ai/answer", HTTP_POST, [this]() { handleHttpAnswer(); });
     _web.on("/api/ai/ask_phone", HTTP_POST, [this]() { handleHttpAskPhone(); });
 
-    // Intentionally FAIL OS connectivity checks (do NOT 302 to a "portal").
-    // Success/redirect makes Xiaomi treat SoftAP as the default WAN and drops LTE.
-    auto failProbe = [this]() { handleHttpNoInternetProbe(); };
-    _web.on("/generate_204", HTTP_ANY, failProbe);
-    _web.on("/gen_204", HTTP_ANY, failProbe);
-    _web.on("/hotspot-detect.html", HTTP_ANY, failProbe);
-    _web.on("/library/test/success.html", HTTP_ANY, failProbe);
-    _web.on("/connecttest.txt", HTTP_ANY, failProbe);
-    _web.on("/ncsi.txt", HTTP_ANY, failProbe);
-    _web.on("/fwlink", HTTP_ANY, failProbe);
-    _web.on("/success.txt", HTTP_ANY, failProbe);
-    _web.on("/canonical.html", HTTP_ANY, failProbe);
-    _web.onNotFound(failProbe);
+    // Captive detectors: HTTP 200 + HTML (NOT 204) → Xiaomi opens login sheet.
+    // Selective DNS maps only these hostnames to SoftAP; LLM hosts stay on LTE DNS.
+    auto sheet = [this]() { handleHttpCaptiveSheet(); };
+    _web.on("/generate_204", HTTP_ANY, sheet);
+    _web.on("/gen_204", HTTP_ANY, sheet);
+    _web.on("/hotspot-detect.html", HTTP_ANY, sheet);
+    _web.on("/library/test/success.html", HTTP_ANY, sheet);
+    _web.on("/connecttest.txt", HTTP_ANY, sheet);
+    _web.on("/ncsi.txt", HTTP_ANY, sheet);
+    _web.on("/fwlink", HTTP_ANY, sheet);
+    _web.on("/success.txt", HTTP_ANY, sheet);
+    _web.on("/canonical.html", HTTP_ANY, sheet);
+    _web.on("/redirect", HTTP_ANY, sheet);
+    _web.onNotFound(sheet);
 }
 
-void AiApp::handleHttpNoInternetProbe() {
-    // 404 / empty — Android: "Connected, no internet" → keep mobile data for WAN.
-    _web.sendHeader("Cache-Control", "no-store");
-    _web.send(404, "text/plain", "");
+void AiApp::handleHttpCaptiveSheet() {
+    _web.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+    _web.sendHeader("Pragma", "no-cache");
+    // 200 with body (not 204) triggers captive portal UI on Android/Xiaomi.
+    _web.send_P(200, "text/html; charset=utf-8", kCaptiveSheetHtml);
 }
 
 void AiApp::handleHttpRoot() {
@@ -612,7 +759,7 @@ void AiApp::handleHttpAskPhone() {
 
 void AiApp::pumpSoftAp() {
     if (!_portalActive) return;
-    // No DNSServer — phone must use cellular DNS for LLM hosts.
+    pumpSelectiveDns();
     _web.handleClient();
 
     uint32_t now = millis();
@@ -1197,7 +1344,7 @@ void AiApp::renderMain(Canvas &c, const ColorTheme &theme) {
         snprintf(src, sizeof(src), "SRC %s", _source);
         c.drawText(18, sourceY, src, 1, dim, 1);
     } else if (_portalActive) {
-        c.drawText(18, sourceY, "CHROME 192.168.4.1", 1, dim, 1);
+        c.drawText(18, sourceY, "OPEN http://192.168.4.1", 1, dim, 1);
     } else {
         c.drawText(18, sourceY, "SOFTAP OFF", 1, dim, 1);
     }
