@@ -1,7 +1,10 @@
 #include "AiApp.h"
+#include "../../hw/SdManager.h"
 
 #include <Arduino.h>
 #include <NimBLEDevice.h>
+#include <WiFi.h>
+#include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/portmacro.h>
 #include <stdio.h>
@@ -16,7 +19,7 @@ static bool hitRect(int px, int py, int x, int y, int w, int h) {
     return px >= x && px < (x + w) && py >= y && py < (y + h);
 }
 
-// Standard 11-col ЙЦУКЕН (Х after З — not shifted onto SYM).
+// Larger hit targets for classroom typing (miss keys).
 static const char *kKbRu[3][11] = {
     {"Й","Ц","У","К","Е","Н","Г","Ш","Щ","З","Х"},
     {"Ф","Ы","В","А","П","Р","О","Л","Д","Ж","Э"},
@@ -38,14 +41,13 @@ static const char *kKbSym[3][11] = {
     {"×","÷","±","√","π","°","<",">",".",",","_"}
 };
 
-// Wide keys, normal height, full 410px (11×37).
 static constexpr int kKbCols   = 11;
-static constexpr int kKbKeyW   = 36;
-static constexpr int kKbKeyH   = 54;
+static constexpr int kKbKeyW   = 37;
+static constexpr int kKbKeyH   = 58;
 static constexpr int kKbPitchX = 37;
-static constexpr int kKbPitchY = 60;
+static constexpr int kKbPitchY = 62;
 static constexpr int kKbOriginX = 2;
-static constexpr int kKbOriginY = 214;
+static constexpr int kKbOriginY = 208;
 
 static AiApp *g_ai = nullptr;
 static NimBLEServer *g_server = nullptr;
@@ -62,8 +64,6 @@ class AiBleServerCallbacks : public NimBLEServerCallbacks {
         (void)pServer;
         if (g_ai) {
             g_ai->onBleConnect(false);
-            // Re-advertise only while screen is awake and BLE session is kept alive
-            // (calc ↔ AI). Never advertise forever with the display asleep.
             if (g_adv && g_ai->allowAdvertise()) {
                 g_adv->start();
             }
@@ -83,6 +83,170 @@ class AiBleRxCallbacks : public NimBLECharacteristicCallbacks {
 static AiBleServerCallbacks g_serverCb;
 static AiBleRxCallbacks g_rxCb;
 
+// SoftAP AI portal: type on phone (classroom) + poll watch keyboard Q.
+// Phone browser uses cellular for Wikipedia while SoftAP has no upstream.
+static const char kAiPortalHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta http-equiv="Cache-Control" content="no-store">
+<title>CGB AI</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#000;color:#fff;font-family:ui-monospace,Menlo,Consolas,monospace;padding:16px 14px 36px;max-width:520px;margin:0 auto}
+.hdr{text-align:center;padding:6px 0 14px;border-bottom:1px solid #333;margin-bottom:14px}
+.logo{font-size:28px;letter-spacing:.2em;font-weight:700}
+.sub{font-size:11px;color:#999;letter-spacing:.16em;margin-top:6px;text-transform:uppercase}
+.hint{font-size:12px;color:#aaa;line-height:1.45;border:1px solid #444;padding:10px 12px;margin-bottom:14px}
+.card{border:1px solid #fff;padding:14px;margin-bottom:14px}
+h2{font-size:12px;letter-spacing:.14em;margin-bottom:10px;text-transform:uppercase;border-bottom:1px solid #2a2a2a;padding-bottom:6px}
+label{display:block;font-size:11px;color:#aaa;margin:8px 0 6px;letter-spacing:.1em;text-transform:uppercase}
+textarea,input{width:100%;background:#000;color:#fff;border:1px solid #666;padding:12px;font:inherit;font-size:17px;outline:none}
+textarea{min-height:88px;resize:vertical}
+textarea:focus,input:focus{border-color:#fff}
+.btn{display:block;width:100%;margin-top:12px;background:#fff;color:#000;border:0;padding:14px;font:inherit;font-size:13px;font-weight:700;letter-spacing:.12em;text-transform:uppercase}
+.btn:disabled{opacity:.4}
+.ans{margin-top:10px;font-size:14px;line-height:1.45;white-space:pre-wrap;min-height:40px;color:#eee}
+.msg{margin-top:8px;font-size:12px;color:#9a9a9a;min-height:16px}
+.stat{font-size:11px;color:#888;margin-bottom:12px;letter-spacing:.08em}
+a{color:#fff}
+</style>
+</head>
+<body>
+<div class="hdr"><div class="logo">CGB AI</div><div class="sub">SoftAP · Wi‑Fi same as photos</div></div>
+<div class="hint">1) Join <b>CGB-WATCH</b> · 2) Open <a href="http://192.168.4.1/">192.168.4.1</a> in Chrome · 3) Type short topic (e.g. кровообращение). Phone uses mobile data for answers.</div>
+<div class="stat" id="st">…</div>
+<div class="card">
+  <h2>Ask on phone</h2>
+  <label for="q">Question (RU ok, short ok)</label>
+  <textarea id="q" placeholder="кровообращение / теорема Пифагора / 2+2" autocomplete="off"></textarea>
+  <button class="btn" id="ask" type="button">ASK</button>
+  <div class="msg" id="m"></div>
+  <div class="ans" id="a">Answer appears here</div>
+</div>
+<div class="card">
+  <h2>Watch keyboard queue</h2>
+  <div class="msg" id="pend">No pending question</div>
+  <button class="btn" id="ansPend" type="button">ANSWER WATCH Q</button>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+const UA='CgbAiPortal/1.0';
+function setMsg(t){$('m').textContent=t||'';}
+function setAns(t){$('a').textContent=t||'';}
+function esc(s){return encodeURIComponent(s||'');}
+
+async function wikiOpen(q){
+  const u='https://ru.wikipedia.org/w/api.php?action=opensearch&search='+esc(q)+'&limit=8&namespace=0&format=json&origin=*';
+  const r=await fetch(u,{headers:{'Accept':'application/json'}});
+  if(!r.ok) throw new Error('wiki open '+r.status);
+  const j=await r.json();
+  return (j&&j[1])||[];
+}
+function scoreTitle(q,t){
+  const a=(q||'').toLowerCase().replace(/\s+/g,' ').trim();
+  const b=(t||'').toLowerCase();
+  if(!a||!b) return 0;
+  if(b===a) return 100;
+  if(b.includes(a)) return 80;
+  if(a.includes(b)) return 70;
+  let hit=0; for(const w of a.split(' ')){ if(w.length>2 && b.includes(w)) hit++; }
+  return hit*18;
+}
+async function wikiExtract(title){
+  const u='https://ru.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&exchars=700&titles='+esc(title)+'&format=json&origin=*&redirects=1';
+  const r=await fetch(u,{headers:{'Accept':'application/json'}});
+  if(!r.ok) throw new Error('wiki ex '+r.status);
+  const j=await r.json();
+  const pages=j&&j.query&&j.query.pages; if(!pages) return null;
+  const k=Object.keys(pages)[0]; const p=pages[k];
+  if(!p||!p.extract) return null;
+  return (p.title||title)+': '+p.extract.trim();
+}
+async function pollinations(q){
+  const prompt='Ответь кратко по-русски (2-5 предложений) для школьника. Короткие темы и опечатки ок. Без markdown. Тема: '+q;
+  const u='https://text.pollinations.ai/'+esc(prompt);
+  const r=await fetch(u,{headers:{'Accept':'text/plain','User-Agent':UA}});
+  if(!r.ok) return null;
+  let t=(await r.text()||'').trim();
+  if(t.length<3) return null;
+  if(t.length>900) t=t.slice(0,900);
+  return t;
+}
+function localMath(q){
+  let s=(q||'').toLowerCase().replace(/[×÷−]/g,m=>({'×':'*','÷':'/','−':'-'}[m]));
+  s=s.replace(/сколько будет|чему равно|посчитай|вычисли/g,' ').replace(/[=?!]/g,' ').replace(/\s+/g,'');
+  if(!/^[0-9.+\-*/()]+$/.test(s)||!/[0-9]/.test(s)||!/[+\-*/]/.test(s)) return null;
+  try{ const v=Function('"use strict";return('+s+')')(); if(typeof v!=='number'||!isFinite(v)) return null;
+    return q.trim()+' = '+(Math.abs(v-Math.round(v))<1e-9?String(Math.round(v)):String(v));
+  }catch(e){return null;}
+}
+async function answerQuery(q){
+  q=(q||'').trim(); if(!q) throw new Error('empty');
+  const math=localMath(q); if(math) return math;
+  try{
+    const titles=await wikiOpen(q);
+    titles.sort((x,y)=>scoreTitle(q,y)-scoreTitle(q,x));
+    for(const t of titles.slice(0,5)){
+      const ex=await wikiExtract(t);
+      if(ex&&ex.length>20) return ex;
+    }
+  }catch(e){}
+  try{
+    const llm=await pollinations(q);
+    if(llm) return llm;
+  }catch(e){}
+  // Expand short topic
+  if(q.length<40){
+    try{
+      const titles=await wikiOpen('что такое '+q);
+      for(const t of titles.slice(0,4)){
+        const ex=await wikiExtract(t);
+        if(ex&&ex.length>20) return ex;
+      }
+    }catch(e){}
+  }
+  throw new Error('no answer');
+}
+async function postWatch(ans){
+  const fd=new FormData();
+  fd.append('answer',ans);
+  await fetch('/api/ai/answer',{method:'POST',body:fd});
+}
+async function refresh(){
+  try{
+    const r=await fetch('/api/ai/status'); const j=await r.json();
+    $('st').textContent='WIFI '+ (j.ssid||'CGB-WATCH')+' · clients '+j.clients+' · pending '+(j.pending?1:0);
+    if(j.pending&&j.query){
+      $('pend').textContent='Watch Q: '+j.query;
+    } else {
+      $('pend').textContent='No pending question from watch';
+    }
+  }catch(e){$('st').textContent='status err';}
+}
+$('ask').onclick=async()=>{
+  const q=$('q').value.trim(); if(!q){setMsg('Type a question');return;}
+  $('ask').disabled=true; setMsg('Searching…'); setAns('');
+  try{
+    const ans=await answerQuery(q);
+    setAns(ans); setMsg('OK — also sent to watch');
+    try{await postWatch(ans);}catch(e){}
+  }catch(e){ setMsg('Fail: '+(e.message||e)+' — keep mobile data ON'); }
+  $('ask').disabled=false; refresh();
+};
+$('ansPend').onclick=async()=>{
+  try{
+    const r=await fetch('/api/ai/pending'); const j=await r.json();
+    if(!j.pending||!j.query){setMsg('No watch question');return;}
+    $('q').value=j.query; $('ask').click();
+  }catch(e){setMsg('pending err');}
+};
+refresh(); setInterval(refresh,2000);
+</script>
+</body></html>
+)rawliteral";
+
 } // namespace
 
 size_t AiApp::utf8CharLen(uint8_t lead) {
@@ -99,7 +263,6 @@ size_t AiApp::utf8SafeCopyLen(const char *s, size_t maxBytes) {
     while (s[i] && i < maxBytes) {
         size_t cl = utf8CharLen(static_cast<uint8_t>(s[i]));
         if (i + cl > maxBytes) break;
-        // Incomplete sequence at end of available bytes
         for (size_t k = 1; k < cl; ++k) {
             if (!s[i + k]) return i;
         }
@@ -123,67 +286,6 @@ void AiApp::utf8Append(char *buf, size_t &len, size_t cap, const char *utf8Str) 
     memcpy(buf + len, utf8Str, add);
     len += add;
     buf[len] = '\0';
-}
-
-void AiApp::appendAnswerUtf8(const char *payload) {
-    payload = stripBom(payload);
-    if (!payload || !payload[0]) return;
-    // Skip combining marks / normalize a few Wikipedia typography chars into ASCII/Cyrillic-safe form
-    char tmp[512];
-    size_t tlen = 0;
-    const char *p = payload;
-    while (*p && tlen + 4 < sizeof(tmp)) {
-        size_t cl = utf8CharLen(static_cast<uint8_t>(*p));
-        uint32_t cp = 0;
-        if (cl == 1) {
-            cp = static_cast<uint8_t>(*p);
-        } else if (cl == 2 && p[1]) {
-            cp = ((static_cast<uint8_t>(p[0]) & 0x1Fu) << 6) | (static_cast<uint8_t>(p[1]) & 0x3Fu);
-        } else if (cl == 3 && p[1] && p[2]) {
-            cp = ((static_cast<uint8_t>(p[0]) & 0x0Fu) << 12) |
-                 ((static_cast<uint8_t>(p[1]) & 0x3Fu) << 6) |
-                 (static_cast<uint8_t>(p[2]) & 0x3Fu);
-        } else if (cl == 4 && p[1] && p[2] && p[3]) {
-            cp = ((static_cast<uint8_t>(p[0]) & 0x07u) << 18) |
-                 ((static_cast<uint8_t>(p[1]) & 0x3Fu) << 12) |
-                 ((static_cast<uint8_t>(p[2]) & 0x3Fu) << 6) |
-                 (static_cast<uint8_t>(p[3]) & 0x3Fu);
-        } else {
-            break; // incomplete — stop; next BLE chunk continues the line assembler
-        }
-        p += cl;
-
-        // Combining diacritics (Wikipedia: фотоси́нтез) — skip
-        if (cp >= 0x0300 && cp <= 0x036F) continue;
-        // Typographic punctuation → ASCII
-        if (cp == 0x2013 || cp == 0x2014) { tmp[tlen++] = '-'; continue; }
-        if (cp == 0x2018 || cp == 0x2019 || cp == 0x201A) { tmp[tlen++] = '\''; continue; }
-        if (cp == 0x201C || cp == 0x201D || cp == 0x201E) { tmp[tlen++] = '"'; continue; }
-        if (cp == 0x00A0 || cp == 0x202F) { tmp[tlen++] = ' '; continue; }
-        if (cp == 0x2026) { // …
-            if (tlen + 3 < sizeof(tmp)) { tmp[tlen++] = '.'; tmp[tlen++] = '.'; tmp[tlen++] = '.'; }
-            continue;
-        }
-
-        // Re-encode codepoint as UTF-8 into tmp (or ASCII for remaps)
-        if (cp < 0x80) {
-            tmp[tlen++] = static_cast<char>(cp);
-        } else if (cp < 0x800) {
-            if (tlen + 2 >= sizeof(tmp)) break;
-            tmp[tlen++] = static_cast<char>(0xC0 | (cp >> 6));
-            tmp[tlen++] = static_cast<char>(0x80 | (cp & 0x3F));
-        } else if (cp < 0x10000) {
-            if (tlen + 3 >= sizeof(tmp)) break;
-            tmp[tlen++] = static_cast<char>(0xE0 | (cp >> 12));
-            tmp[tlen++] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-            tmp[tlen++] = static_cast<char>(0x80 | (cp & 0x3F));
-        } else {
-            // Skip astral planes (emoji) — watch font has no glyphs
-            continue;
-        }
-    }
-    tmp[tlen] = '\0';
-    utf8Append(_answer, _answerLen, sizeof(_answer), tmp);
 }
 
 void AiApp::utf8Del(char *buf, size_t &len) {
@@ -214,12 +316,89 @@ void AiApp::truncUtf8(char *dst, size_t dstCap, const char *src, int maxCp) {
     dst[bi] = '\0';
 }
 
-void AiApp::onBleConnect(bool connected) {
-    if (connected) {
-        _evtConnect = true;
-    } else {
-        _evtDisconnect = true;
+void AiApp::jsonEscapeAppend(String &out, const char *s) {
+    if (!s) return;
+    for (const char *p = s; *p; ++p) {
+        char c = *p;
+        if (c == '"' || c == '\\') { out += '\\'; out += c; }
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (static_cast<uint8_t>(c) < 0x20) continue;
+        else out += c;
     }
+}
+
+void AiApp::appendAnswerUtf8(const char *payload) {
+    payload = stripBom(payload);
+    if (!payload || !payload[0]) return;
+    char tmp[512];
+    size_t tlen = 0;
+    const char *p = payload;
+    while (*p && tlen + 4 < sizeof(tmp)) {
+        size_t cl = utf8CharLen(static_cast<uint8_t>(*p));
+        uint32_t cp = 0;
+        if (cl == 1) {
+            cp = static_cast<uint8_t>(*p);
+        } else if (cl == 2 && p[1]) {
+            cp = ((static_cast<uint8_t>(p[0]) & 0x1Fu) << 6) | (static_cast<uint8_t>(p[1]) & 0x3Fu);
+        } else if (cl == 3 && p[1] && p[2]) {
+            cp = ((static_cast<uint8_t>(p[0]) & 0x0Fu) << 12) |
+                 ((static_cast<uint8_t>(p[1]) & 0x3Fu) << 6) |
+                 (static_cast<uint8_t>(p[2]) & 0x3Fu);
+        } else if (cl == 4 && p[1] && p[2] && p[3]) {
+            cp = ((static_cast<uint8_t>(p[0]) & 0x07u) << 18) |
+                 ((static_cast<uint8_t>(p[1]) & 0x3Fu) << 12) |
+                 ((static_cast<uint8_t>(p[2]) & 0x3Fu) << 6) |
+                 (static_cast<uint8_t>(p[3]) & 0x3Fu);
+        } else {
+            break;
+        }
+        p += cl;
+        if (cp >= 0x0300 && cp <= 0x036F) continue;
+        if (cp == 0x2013 || cp == 0x2014) { tmp[tlen++] = '-'; continue; }
+        if (cp == 0x2018 || cp == 0x2019 || cp == 0x201A) { tmp[tlen++] = '\''; continue; }
+        if (cp == 0x201C || cp == 0x201D || cp == 0x201E) { tmp[tlen++] = '"'; continue; }
+        if (cp == 0x00A0 || cp == 0x202F) { tmp[tlen++] = ' '; continue; }
+        if (cp == 0x2026) {
+            if (tlen + 3 < sizeof(tmp)) { tmp[tlen++] = '.'; tmp[tlen++] = '.'; tmp[tlen++] = '.'; }
+            continue;
+        }
+        if (cp < 0x80) {
+            tmp[tlen++] = static_cast<char>(cp);
+        } else if (cp < 0x800) {
+            if (tlen + 2 >= sizeof(tmp)) break;
+            tmp[tlen++] = static_cast<char>(0xC0 | (cp >> 6));
+            tmp[tlen++] = static_cast<char>(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            if (tlen + 3 >= sizeof(tmp)) break;
+            tmp[tlen++] = static_cast<char>(0xE0 | (cp >> 12));
+            tmp[tlen++] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+            tmp[tlen++] = static_cast<char>(0x80 | (cp & 0x3F));
+        }
+    }
+    tmp[tlen] = '\0';
+    utf8Append(_answer, _answerLen, sizeof(_answer), tmp);
+}
+
+void AiApp::applyAnswer(const char *payload, const char *source) {
+    _answer[0] = '\0';
+    _answerLen = 0;
+    appendAnswerUtf8(payload);
+    _answerStarted = true;
+    _awaitingAnswer = false;
+    _pendingFresh = false;
+    _pendingQuery[0] = '\0';
+    if (source) {
+        strncpy(_source, source, sizeof(_source) - 1);
+        _source[sizeof(_source) - 1] = '\0';
+    }
+    refreshStatus();
+    _dirty = true;
+}
+
+void AiApp::onBleConnect(bool connected) {
+    if (connected) _evtConnect = true;
+    else _evtDisconnect = true;
 }
 
 void AiApp::onBleRx(const uint8_t *data, size_t len) {
@@ -236,34 +415,200 @@ void AiApp::onBleRx(const uint8_t *data, size_t len) {
     portEXIT_CRITICAL(&g_rxMux);
 }
 
-void AiApp::refreshBtStatus() {
+void AiApp::refreshStatus() {
     if (_awaitingAnswer) {
         snprintf(_status, sizeof(_status), "ASKING...");
-    } else if (_bleConnected) {
+        return;
+    }
+    if (_portalActive) {
+        int n = WiFi.softAPgetStationNum();
+        if (n > 0) snprintf(_status, sizeof(_status), "WIFI %d PHONE", n);
+        else snprintf(_status, sizeof(_status), "WIFI WAIT");
+        return;
+    }
+    if (_bleConnected) {
         snprintf(_status, sizeof(_status), "BT OK");
-    } else if (_bleReady) {
+        return;
+    }
+    if (_bleReady) {
         snprintf(_status, sizeof(_status), "BT WAIT");
-    } else {
-        snprintf(_status, sizeof(_status), "BT OFF");
+        return;
+    }
+    snprintf(_status, sizeof(_status), "RADIO OFF");
+}
+
+bool AiApp::startSoftAp() {
+    if (_portalActive) return true;
+
+    // SoftAP and NimBLE together are a reboot risk — stop BLE first.
+    if (_bleReady) stopBle();
+
+    WiFi.persistent(false);
+    WiFi.disconnect(true, true);
+    WiFi.mode(WIFI_OFF);
+    delay(50);
+    yield();
+
+    WiFi.mode(WIFI_AP);
+    delay(40);
+
+    IPAddress ip(192, 168, 4, 1);
+    IPAddress mask(255, 255, 255, 0);
+    WiFi.softAPConfig(ip, ip, mask);
+    bool apOk = WiFi.softAP(AP_SSID, nullptr, 6, 0, 4);
+    if (!apOk) {
+        Serial.println("[AI] SoftAP start failed");
+        WiFi.mode(WIFI_OFF);
+        return false;
+    }
+
+    _dns.setErrorReplyCode(DNSReplyCode::NoError);
+    _dns.start(53, "*", ip);
+    registerWebRoutes();
+    _web.begin();
+
+    _portalActive = true;
+    _transport = Transport::SOFTAP;
+    _lastClientCount = WiFi.softAPgetStationNum();
+    _lastStatusMs = millis();
+    refreshStatus();
+    _dirty = true;
+    Serial.printf("[AI] SoftAP ACTIVE SSID=%s IP=%s heap=%u\n",
+                  AP_SSID, WiFi.softAPIP().toString().c_str(),
+                  static_cast<unsigned>(ESP.getFreeHeap()));
+    return true;
+}
+
+void AiApp::stopSoftAp() {
+    if (!_portalActive) return;
+    _web.stop();
+    _dns.stop();
+    WiFi.softAPdisconnect(true);
+    WiFi.mode(WIFI_OFF);
+    _portalActive = false;
+    _lastClientCount = -1;
+    refreshStatus();
+    _dirty = true;
+    Serial.println("[AI] SoftAP STOPPED");
+}
+
+void AiApp::registerWebRoutes() {
+    _web.on("/", HTTP_GET, [this]() { handleHttpRoot(); });
+    _web.on("/api/ai/status", HTTP_GET, [this]() { handleHttpStatus(); });
+    _web.on("/api/ai/pending", HTTP_GET, [this]() { handleHttpPending(); });
+    _web.on("/api/ai/answer", HTTP_POST, [this]() { handleHttpAnswer(); });
+    _web.on("/api/ai/ask_phone", HTTP_POST, [this]() { handleHttpAskPhone(); });
+    _web.on("/generate_204", HTTP_ANY, [this]() { handleHttpCaptiveRedirect(); });
+    _web.on("/gen_204", HTTP_ANY, [this]() { handleHttpCaptiveRedirect(); });
+    _web.on("/hotspot-detect.html", HTTP_ANY, [this]() { handleHttpCaptiveRedirect(); });
+    _web.on("/library/test/success.html", HTTP_ANY, [this]() { handleHttpCaptiveRedirect(); });
+    _web.on("/connecttest.txt", HTTP_ANY, [this]() { handleHttpCaptiveRedirect(); });
+    _web.on("/ncsi.txt", HTTP_ANY, [this]() { handleHttpCaptiveRedirect(); });
+    _web.on("/fwlink", HTTP_ANY, [this]() { handleHttpCaptiveRedirect(); });
+    _web.onNotFound([this]() { handleHttpCaptiveRedirect(); });
+}
+
+void AiApp::handleHttpCaptiveRedirect() {
+    _web.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+    _web.sendHeader("Pragma", "no-cache");
+    _web.sendHeader("Location", "http://192.168.4.1/?v=ai1", true);
+    _web.send(302, "text/plain", "");
+}
+
+void AiApp::handleHttpRoot() {
+    _web.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+    _web.sendHeader("Pragma", "no-cache");
+    _web.send_P(200, "text/html; charset=utf-8", kAiPortalHtml);
+}
+
+void AiApp::handleHttpStatus() {
+    String json;
+    json.reserve(192);
+    json += "{\"ok\":true,\"ssid\":\"";
+    json += AP_SSID;
+    json += "\",\"clients\":";
+    json += String(WiFi.softAPgetStationNum());
+    json += ",\"pending\":";
+    json += (_pendingFresh && _pendingQuery[0]) ? "true" : "false";
+    json += ",\"awaiting\":";
+    json += _awaitingAnswer ? "true" : "false";
+    json += ",\"qid\":";
+    json += String(_pendingId);
+    json += ",\"query\":\"";
+    jsonEscapeAppend(json, _pendingQuery);
+    json += "\"}";
+    _web.send(200, "application/json; charset=utf-8", json);
+}
+
+void AiApp::handleHttpPending() {
+    handleHttpStatus();
+}
+
+void AiApp::handleHttpAnswer() {
+    String ans = _web.arg("answer");
+    ans.trim();
+    if (ans.length() == 0) {
+        _web.send(400, "application/json", "{\"ok\":false,\"error\":\"empty\"}");
+        return;
+    }
+    if (ans.length() > static_cast<int>(MAX_ANSWER - 1)) {
+        ans = ans.substring(0, static_cast<int>(MAX_ANSWER - 1));
+    }
+    applyAnswer(ans.c_str(), "SOFTAP");
+    Serial.printf("[AI] SoftAP answer len=%u\n", static_cast<unsigned>(ans.length()));
+    _web.send(200, "application/json", "{\"ok\":true}");
+}
+
+void AiApp::handleHttpAskPhone() {
+    // Phone-typed Q mirrored to watch query field (answer still comes via /answer).
+    String q = _web.arg("q");
+    q.trim();
+    if (q.length() == 0) {
+        _web.send(400, "application/json", "{\"ok\":false}");
+        return;
+    }
+    if (q.length() > static_cast<int>(MAX_QUERY - 1)) {
+        q = q.substring(0, static_cast<int>(MAX_QUERY - 1));
+    }
+    strncpy(_query, q.c_str(), sizeof(_query) - 1);
+    _query[sizeof(_query) - 1] = '\0';
+    _queryLen = strlen(_query);
+    _dirty = true;
+    _web.send(200, "application/json", "{\"ok\":true}");
+}
+
+void AiApp::pumpSoftAp() {
+    if (!_portalActive) return;
+    _dns.processNextRequest();
+    _web.handleClient();
+
+    uint32_t now = millis();
+    if (now - _lastStatusMs >= 700) {
+        _lastStatusMs = now;
+        int n = WiFi.softAPgetStationNum();
+        if (n != _lastClientCount) {
+            _lastClientCount = n;
+            refreshStatus();
+            _dirty = true;
+        }
     }
 }
 
 void AiApp::startBle() {
+    if (_portalActive) {
+        Serial.println("[AI] BLE blocked while SoftAP active");
+        return;
+    }
     g_ai = this;
-    // Soft re-enter: stack left alive after exit (deinit on UI caused lag/reboot).
     if (_bleReady && g_server && g_tx && g_rx) {
         _bleConnected = (g_server->getConnectedCount() > 0);
-        if (g_adv && !_bleConnected) {
-            g_adv->start();
-        }
-        refreshBtStatus();
-        Serial.printf("[AI] BLE resume connected=%d\n", _bleConnected ? 1 : 0);
+        if (g_adv && !_bleConnected) g_adv->start();
+        refreshStatus();
         return;
     }
 
     if (!NimBLEDevice::getInitialized()) {
         NimBLEDevice::init(BLE_ADV_NAME);
-        // Moderate TX — P9 was max power and burns idle battery while advertising
         NimBLEDevice::setPower(ESP_PWR_LVL_P3);
         NimBLEDevice::setMTU(247);
     } else {
@@ -278,13 +623,10 @@ void AiApp::startBle() {
     NimBLEService *svc = g_server->getServiceByUUID(NUS_SERVICE_UUID);
     if (!svc) {
         svc = g_server->createService(NUS_SERVICE_UUID);
-        // READ|NOTIFY so Android can discover CCCD reliably; phone subscribes for Q:
         g_tx = svc->createCharacteristic(
-            NUS_TX_UUID,
-            NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+            NUS_TX_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
         g_rx = svc->createCharacteristic(
-            NUS_RX_UUID,
-            NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+            NUS_RX_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
         g_rx->setCallbacks(&g_rxCb);
         svc->start();
     } else {
@@ -300,15 +642,15 @@ void AiApp::startBle() {
     g_adv->start();
 
     _bleReady = true;
+    _transport = Transport::BLE;
     _bleConnected = (g_server && g_server->getConnectedCount() > 0);
-    refreshBtStatus();
-    Serial.printf("[AI] BLE advertise \"%s\" NUS %s\n", BLE_ADV_NAME, NUS_SERVICE_UUID);
+    refreshStatus();
+    Serial.println("[AI] BLE advertise (fallback)");
 }
 
 void AiApp::stopBle() {
-    // Soft stop peers + advertising. NEVER NimBLEDevice::deinit() here (reboot/lag).
     cancelAsk();
-    g_ai = nullptr; // callbacks become no-ops until startBle reattaches
+    g_ai = nullptr;
     _bleConnected = false;
     _awaitingAnswer = false;
     _rxAccLen = 0;
@@ -317,36 +659,38 @@ void AiApp::stopBle() {
     _evtDisconnect = false;
     _evtRx = false;
 
-    if (g_adv) {
-        g_adv->stop();
-    }
+    if (g_adv) g_adv->stop();
     if (g_server) {
         std::vector<uint16_t> peers = g_server->getPeerDevices();
-        for (uint16_t peer : peers) {
-            g_server->disconnect(peer);
-        }
+        for (uint16_t peer : peers) g_server->disconnect(peer);
     }
-    refreshBtStatus();
-    Serial.println("[AI] BLE soft-stop (stack kept)");
+    _bleReady = false;
+    refreshStatus();
+    Serial.println("[AI] BLE soft-stop");
 }
 
-void AiApp::userDisconnect() {
-    // Explicit OFF from AI UI — drop phone link, then advertise again for APK reconnect.
-    Serial.println("[AI] user disconnect");
-    stopBle();
+void AiApp::userToggleBle() {
+    if (_portalActive) {
+        // Leave SoftAP and try BLE fallback
+        stopSoftAp();
+        delay(40);
+        startBle();
+        snprintf(_status, sizeof(_status), "BT WAIT");
+        _dirty = true;
+        return;
+    }
+    if (_bleConnected || _bleReady) {
+        stopBle();
+        startSoftAp();
+        return;
+    }
     startBle();
-    snprintf(_status, sizeof(_status), "BT WAIT");
-    _dirty = true;
 }
 
 bool AiApp::notifyTx(const char *utf8Line) {
     if (!_bleConnected || !g_tx || !utf8Line) return false;
-    if (g_tx->getSubscribedCount() == 0) {
-        Serial.println("[AI] TX notify: no CCCD subscriber");
-        return false;
-    }
+    if (g_tx->getSubscribedCount() == 0) return false;
     size_t len = strlen(utf8Line);
-    // Small chunks; never split mid-UTF-8; companion reassembles until \n
     const size_t kChunk = 80;
     size_t off = 0;
     while (off < len) {
@@ -360,62 +704,64 @@ bool AiApp::notifyTx(const char *utf8Line) {
     return true;
 }
 
-void AiApp::onEnter() {
+void AiApp::onEnter(HardwareManager &hw) {
     _view = View::MAIN;
     _kbPage = KbPage::RU;
     _scrollY = 0;
     _dragLastY = -1;
     _dirty = true;
     _displayAsleep = false;
-    // Reattach UI to the already-running BLE session when present.
-    // Do not wipe answer / RX / link state — leaving AI must keep the phone link
-    // while the screen stays ON (calc ↔ AI). After display sleep, soft-stop may
-    // have cleared the stack — startBle() re-advertises for APK reconnect.
-    startBle();
-    refreshBtStatus();
-    Serial.printf("[AI] enter BLE thin-client connected=%d ready=%d\n",
-                  _bleConnected ? 1 : 0, _bleReady ? 1 : 0);
+
+    // Free shared SPI before SoftAP (same failure mode as Chat + SD).
+    SdManager::instance().releaseForRadio(hw);
+    delay(30);
+    yield();
+
+    Serial.printf("[AI] enter SoftAP heap=%u\n", static_cast<unsigned>(ESP.getFreeHeap()));
+    if (!startSoftAp()) {
+        snprintf(_status, sizeof(_status), "WIFI FAIL");
+        _dirty = true;
+    }
 }
 
 void AiApp::onExit() {
-    // Leave AI UI only. Keep Nordic UART session + advertising/link alive
-    // while the display is awake. Display sleep uses onDisplaySleep().
     _view = View::MAIN;
     _dragLastY = -1;
-    Serial.printf("[AI] leave UI (BLE kept) connected=%d\n", _bleConnected ? 1 : 0);
+    // SoftAP must stop when leaving AI so Chat/Notes can own the radio.
+    stopSoftAp();
+    if (_bleReady) stopBle();
+    Serial.println("[AI] leave UI radios off");
+}
+
+void AiApp::stopAllRadios() {
+    stopSoftAp();
+    if (_bleReady) stopBle();
+    WiFi.mode(WIFI_OFF);
+    delay(20);
 }
 
 void AiApp::onDisplaySleep() {
     _displayAsleep = true;
     _sleepPeerSinceMs = millis();
-
-    if (g_adv) {
-        g_adv->stop();
+    // SoftAP burns power — stop on sleep; user re-opens AI to restart.
+    if (_portalActive) {
+        Serial.println("[AI] display sleep → SoftAP off");
+        stopSoftAp();
+        return;
     }
-
-    // Refresh connection count from stack if still up
+    if (g_adv) g_adv->stop();
     if (_bleReady && g_server) {
         _bleConnected = (g_server->getConnectedCount() > 0);
     }
-
-    if (!_bleReady) {
-        Serial.println("[AI] display sleep: BLE already off");
-        return;
-    }
-
+    if (!_bleReady) return;
     if (!_bleConnected) {
-        // No phone linked — soft-stop so advertising/radio do not idle-drain
-        Serial.println("[AI] display sleep: no peer → soft-stop BLE");
         stopBle();
-        _displayAsleep = true; // stopBle clears flags; keep sleep latch
+        _displayAsleep = true;
         return;
     }
-
-    // Peer connected: keep GATT link, advertising OFF, lower TX duty
     if (NimBLEDevice::getInitialized()) {
         NimBLEDevice::setPower(ESP_PWR_LVL_N12);
     }
-    Serial.println("[AI] display sleep: peer kept, advertising OFF");
 }
 
 void AiApp::onDisplayWake() {
@@ -424,19 +770,16 @@ void AiApp::onDisplayWake() {
     if (_bleReady && NimBLEDevice::getInitialized()) {
         NimBLEDevice::setPower(ESP_PWR_LVL_P3);
     }
-    // Do not auto-advertise on wake — onEnter()/user BT chip restarts discoverability.
-    // If a peer is still linked, leave the connection alone for calc ↔ AI UX.
-    Serial.printf("[AI] display wake: bleReady=%d connected=%d\n",
-                  _bleReady ? 1 : 0, _bleConnected ? 1 : 0);
 }
 
 void AiApp::cancelAsk() {
     _awaitingAnswer = false;
     _answerStarted = false;
-    refreshBtStatus();
+    _pendingFresh = false;
+    refreshStatus();
 }
 
-void AiApp::startAskBle(const char *query) {
+void AiApp::startAsk(const char *query) {
     if (!query || !query[0]) {
         snprintf(_status, sizeof(_status), "EMPTY QUERY");
         _dirty = true;
@@ -447,14 +790,6 @@ void AiApp::startAskBle(const char *query) {
         _dirty = true;
         return;
     }
-    if (!_bleConnected) {
-        snprintf(_status, sizeof(_status), "BT WAIT");
-        _dirty = true;
-        return;
-    }
-
-    char line[MAX_QUERY + 8];
-    snprintf(line, sizeof(line), "Q:%s\n", query);
 
     _answer[0] = '\0';
     _answerLen = 0;
@@ -466,23 +801,37 @@ void AiApp::startAskBle(const char *query) {
     snprintf(_status, sizeof(_status), "ASKING...");
     _dirty = true;
 
-    if (!notifyTx(line)) {
-        _awaitingAnswer = false;
-        if (g_tx && g_tx->getSubscribedCount() == 0) {
-            snprintf(_status, sizeof(_status), "PHONE: NO NOTIFY");
-        } else {
-            snprintf(_status, sizeof(_status), "TX FAIL");
-        }
-        _dirty = true;
-        Serial.println("[AI] notify Q failed");
+    if (_portalActive) {
+        strncpy(_pendingQuery, query, sizeof(_pendingQuery) - 1);
+        _pendingQuery[sizeof(_pendingQuery) - 1] = '\0';
+        _pendingFresh = true;
+        ++_pendingId;
+        Serial.printf("[AI] SoftAP pending Q id=%u len=%u\n",
+                      static_cast<unsigned>(_pendingId),
+                      static_cast<unsigned>(strlen(query)));
         return;
     }
-    Serial.printf("[AI] Q sent len=%u\n", static_cast<unsigned>(strlen(query)));
+
+    if (_bleConnected) {
+        char line[MAX_QUERY + 8];
+        snprintf(line, sizeof(line), "Q:%s\n", query);
+        if (!notifyTx(line)) {
+            _awaitingAnswer = false;
+            snprintf(_status, sizeof(_status), "TX FAIL");
+            _dirty = true;
+            return;
+        }
+        Serial.printf("[AI] BLE Q len=%u\n", static_cast<unsigned>(strlen(query)));
+        return;
+    }
+
+    _awaitingAnswer = false;
+    snprintf(_status, sizeof(_status), "JOIN CGB-WATCH");
+    _dirty = true;
 }
 
 void AiApp::handlePhoneLine(const char *line) {
     if (!line || !line[0]) return;
-
     if (line[0] == 'A' && line[1] == ':') {
         const char *payload = stripBom(line + 2);
         if (!_answerStarted) {
@@ -490,20 +839,14 @@ void AiApp::handlePhoneLine(const char *line) {
             _answerLen = 0;
             _answerStarted = true;
             _scrollY = 0;
-            strncpy(_source, "PHONE AI", sizeof(_source) - 1);
-            _source[sizeof(_source) - 1] = '\0';
+            strncpy(_source, "PHONE BT", sizeof(_source) - 1);
         }
-        size_t before = _answerLen;
         appendAnswerUtf8(payload);
         _awaitingAnswer = false;
-        refreshBtStatus();
+        refreshStatus();
         _dirty = true;
-        Serial.printf("[AI] A chunk +%u total=%u\n",
-                      static_cast<unsigned>(_answerLen - before),
-                      static_cast<unsigned>(_answerLen));
         return;
     }
-
     if (line[0] == 'E' && line[1] == ':') {
         const char *payload = stripBom(line + 2);
         _answer[0] = '\0';
@@ -513,31 +856,26 @@ void AiApp::handlePhoneLine(const char *line) {
         strncpy(_source, "ERROR", sizeof(_source) - 1);
         _awaitingAnswer = false;
         _answerStarted = true;
-        refreshBtStatus();
+        refreshStatus();
         _dirty = true;
-        Serial.printf("[AI] E: %s\n", payload);
-        return;
     }
-
-    Serial.printf("[AI] ignore line: %.40s\n", line);
 }
 
 void AiApp::pollIncoming() {
     if (_evtConnect) {
         _evtConnect = false;
         _bleConnected = true;
-        refreshBtStatus();
+        refreshStatus();
         _dirty = true;
-        Serial.println("[AI] BT connected");
     }
     if (_evtDisconnect) {
         _evtDisconnect = false;
         _bleConnected = false;
         _awaitingAnswer = false;
-        refreshBtStatus();
+        refreshStatus();
         _dirty = true;
-        Serial.println("[AI] BT disconnected");
     }
+
     char localRx[768];
     size_t localLen = 0;
     bool hadRx = false;
@@ -562,15 +900,12 @@ void AiApp::pollIncoming() {
             _rxAccLen += n;
             _rxAcc[_rxAccLen] = '\0';
         }
-
         size_t start = 0;
         for (size_t i = 0; i < _rxAccLen; ++i) {
             if (_rxAcc[i] != '\n') continue;
             _rxAcc[i] = '\0';
             size_t L = i - start;
-            if (L > 0 && _rxAcc[start + L - 1] == '\r') {
-                _rxAcc[start + L - 1] = '\0';
-            }
+            if (L > 0 && _rxAcc[start + L - 1] == '\r') _rxAcc[start + L - 1] = '\0';
             handlePhoneLine(_rxAcc + start);
             start = i + 1;
         }
@@ -582,34 +917,29 @@ void AiApp::pollIncoming() {
         }
     }
 
-    // Timeout waiting for answer
-    if (_awaitingAnswer && (millis() - _askStartedMs) > 45000) {
+    if (_awaitingAnswer && (millis() - _askStartedMs) > 60000) {
         _awaitingAnswer = false;
-        snprintf(_answer, sizeof(_answer), "Timeout: phone did not reply. Check companion app.");
+        snprintf(_answer, sizeof(_answer),
+                 "Timeout. Phone: join CGB-WATCH, open 192.168.4.1, tap ANSWER WATCH Q.");
         _answerLen = strlen(_answer);
         strncpy(_source, "TIMEOUT", sizeof(_source) - 1);
-        refreshBtStatus();
+        refreshStatus();
         _dirty = true;
     }
 }
 
 bool AiApp::update() {
+    pumpSoftAp();
     pollIncoming();
 
-    // While display is asleep with a kept peer: soft-stop after idle timeout,
-    // or immediately if the phone already dropped.
     if (_displayAsleep && _bleReady) {
-        if (_bleReady && g_server) {
-            _bleConnected = (g_server->getConnectedCount() > 0);
-        }
+        if (g_server) _bleConnected = (g_server->getConnectedCount() > 0);
         if (!_bleConnected) {
-            Serial.println("[AI] sleep: peer gone → soft-stop BLE");
             stopBle();
             _displayAsleep = true;
         } else if (_sleepPeerSinceMs != 0 &&
                    static_cast<int32_t>(millis() - _sleepPeerSinceMs) >=
                        static_cast<int32_t>(kSleepPeerTimeoutMs)) {
-            Serial.println("[AI] sleep: peer idle timeout → soft-stop BLE");
             stopBle();
             _displayAsleep = true;
         }
@@ -626,7 +956,6 @@ bool AiApp::handleTouch(const TouchEvent &ev) {
 }
 
 bool AiApp::handleMainTouch(const TouchEvent &ev) {
-    // No tap haptics in this app (battery / UX requirement).
     if (ev.type == GestureType::SWIPE_RIGHT) {
         cancelAsk();
         return true;
@@ -664,17 +993,9 @@ bool AiApp::handleMainTouch(const TouchEvent &ev) {
         return true;
     }
 
-    // Header BT chip: OFF when linked (explicit disconnect), else re-advertise
+    // Header transport chip: SoftAP ↔ BLE fallback
     if (hitRect(ev.x, ev.y, 300, 10, 100, 52)) {
-        if (_bleConnected) {
-            userDisconnect();
-        } else if (!_bleReady) {
-            startBle();
-        } else if (g_adv) {
-            g_adv->start();
-            refreshBtStatus();
-            _dirty = true;
-        }
+        userToggleBle();
         return false;
     }
 
@@ -695,7 +1016,7 @@ bool AiApp::handleMainTouch(const TouchEvent &ev) {
             _dirty = true;
             return false;
         }
-        startAskBle(_query);
+        startAsk(_query);
         return false;
     }
 
@@ -708,16 +1029,10 @@ bool AiApp::handleMainTouch(const TouchEvent &ev) {
             _answerLen = 0;
             _source[0] = '\0';
             _scrollY = 0;
-            refreshBtStatus();
+            refreshStatus();
             snprintf(_status, sizeof(_status), "CLEARED");
         }
         _dirty = true;
-        return false;
-    }
-
-    // Full-width DISCONNECT when phone is linked
-    if (_bleConnected && hitRect(ev.x, ev.y, 14, 208, 382, 40)) {
-        userDisconnect();
         return false;
     }
 
@@ -754,7 +1069,7 @@ bool AiApp::handleKeyboardTouch(const TouchEvent &ev) {
         _query[sizeof(_query) - 1] = '\0';
         _view = View::MAIN;
         _dirty = true;
-        if (_queryLen > 0) startAskBle(_query);
+        if (_queryLen > 0) startAsk(_query);
         return false;
     }
 
@@ -774,17 +1089,17 @@ bool AiApp::handleKeyboardTouch(const TouchEvent &ev) {
             }
         }
     }
-    if (hitRect(ev.x, ev.y, 4, 400, 110, 70)) {
+    if (hitRect(ev.x, ev.y, 4, 398, 110, 72)) {
         _kbPage = static_cast<KbPage>((static_cast<uint8_t>(_kbPage) + 1) % 4);
         _dirty = true;
         return false;
     }
-    if (hitRect(ev.x, ev.y, 120, 400, 170, 70)) {
+    if (hitRect(ev.x, ev.y, 120, 398, 170, 72)) {
         utf8Append(_draft, _draftLen, sizeof(_draft), " ");
         _dirty = true;
         return false;
     }
-    if (hitRect(ev.x, ev.y, 296, 400, 110, 70)) {
+    if (hitRect(ev.x, ev.y, 296, 398, 110, 72)) {
         utf8Del(_draft, _draftLen);
         _dirty = true;
         return false;
@@ -810,11 +1125,11 @@ void AiApp::renderMain(Canvas &c, const ColorTheme &theme) {
     c.drawChamferRect(14, 14, 76, 44, 6, 1, dim);
     c.drawTextCentered(52, 29, "ESC", 2, pri, 1);
 
-    c.drawTextCentered(198, 29, "AI BT", 2, pri, 1);
+    c.drawTextCentered(198, 29, "AI WIFI", 2, pri, 1);
 
     c.fillChamferRect(300, 14, 96, 44, 6, dark);
-    c.drawChamferRect(300, 14, 96, 44, 6, 1, _bleConnected ? pri : dim);
-    c.drawTextCentered(348, 29, _bleConnected ? "OFF" : "BT", 2, pri, 1);
+    c.drawChamferRect(300, 14, 96, 44, 6, 1, _portalActive ? pri : dim);
+    c.drawTextCentered(348, 29, _portalActive ? "AP" : (_bleReady ? "BT" : "OFF"), 2, pri, 1);
 
     c.fillChamferRect(14, 70, 382, 70, 8, dark);
     c.drawChamferRect(14, 70, 382, 70, 8, 1, pri);
@@ -824,7 +1139,7 @@ void AiApp::renderMain(Canvas &c, const ColorTheme &theme) {
         c.drawText(28, 86, qline, 2, pri, 1);
         c.drawText(28, 112, "TAP TO EDIT", 1, dim, 1);
     } else {
-        c.drawText(28, 96, "TAP TO TYPE QUERY", 2, dim, 1);
+        c.drawText(28, 96, "TAP / PHONE 192.168.4.1", 2, dim, 1);
     }
 
     c.fillChamferRect(14, 150, 186, 52, 7, _awaitingAnswer ? dark : pri);
@@ -835,16 +1150,10 @@ void AiApp::renderMain(Canvas &c, const ColorTheme &theme) {
     c.drawChamferRect(210, 150, 186, 52, 7, 1, dim);
     c.drawTextCentered(303, 168, _awaitingAnswer ? "STOP" : "CLR", 2, mid, 1);
 
-    // Explicit disconnect control (leave-AI keeps the link; only this drops it)
-    const int statusY = _bleConnected ? 256 : 214;
-    const int sourceY = _bleConnected ? 280 : 238;
-    const int answerY = _bleConnected ? 298 : 258;
-    const int answerH = _bleConnected ? 140 : 180;
-    if (_bleConnected) {
-        c.fillChamferRect(14, 208, 382, 40, 6, dark);
-        c.drawChamferRect(14, 208, 382, 40, 6, 1, pri);
-        c.drawTextCentered(205, 220, "DISCONNECT", 2, pri, 1);
-    }
+    const int statusY = 214;
+    const int sourceY = 238;
+    const int answerY = 258;
+    const int answerH = 180;
 
     char st[44];
     truncUtf8(st, sizeof(st), _status, 28);
@@ -853,17 +1162,18 @@ void AiApp::renderMain(Canvas &c, const ColorTheme &theme) {
         char src[28];
         snprintf(src, sizeof(src), "SRC %s", _source);
         c.drawText(18, sourceY, src, 1, dim, 1);
+    } else if (_portalActive) {
+        c.drawText(18, sourceY, "JOIN CGB-WATCH = AI", 1, dim, 1);
     } else {
-        c.drawText(18, sourceY, "PHONE APP = INTERNET", 1, dim, 1);
+        c.drawText(18, sourceY, "PHONE = INTERNET", 1, dim, 1);
     }
 
-    // Answer box: full width of panel (scale 2 ≈ 12px/glyph → ~29 codepoints).
     c.fillChamferRect(14, answerY, 382, answerH, 8, dark);
     c.drawChamferRect(14, answerY, 382, answerH, 8, 1, dim);
 
     static constexpr int kAnsMaxCp = 29;
     static constexpr int kAnsMaxLines = 64;
-    static char lines[kAnsMaxLines][96]; // room for Cyrillic UTF-8 (2+ bytes/cp)
+    static char lines[kAnsMaxLines][96];
     int lineCount = 0;
     if (_answer[0]) {
         size_t i = 0;
@@ -885,7 +1195,7 @@ void AiApp::renderMain(Canvas &c, const ColorTheme &theme) {
         }
     }
     _answerLines = lineCount;
-    const int vis = _bleConnected ? 5 : 7;
+    const int vis = 7;
     int maxScroll = (lineCount > vis) ? (lineCount - vis) : 0;
     if (_scrollY > maxScroll) _scrollY = maxScroll;
     if (_scrollY < 0) _scrollY = 0;
@@ -929,8 +1239,8 @@ void AiApp::renderKeyboard(Canvas &c, const ColorTheme &theme) {
     c.fillChamferRect(302, 8, 100, 48, 6, pri);
     c.drawTextCentered(352, 24, "ОТПР", 2, 0x0000, 1);
 
-    c.fillChamferRect(8, 64, 394, 136, 8, dark);
-    c.drawChamferRect(8, 64, 394, 136, 8, 1, pri);
+    c.fillChamferRect(8, 64, 394, 130, 8, dark);
+    c.drawChamferRect(8, 64, 394, 130, 8, 1, pri);
 
     char lines[4][80] = {};
     int curL = 0, col = 0;
@@ -972,36 +1282,26 @@ void AiApp::renderKeyboard(Canvas &c, const ColorTheme &theme) {
             int kx = kKbOriginX + colIdx * kKbPitchX;
             c.fillChamferRect(kx, ky, kKbKeyW, kKbKeyH, 4, dark);
             c.drawChamferRect(kx, ky, kKbKeyW, kKbKeyH, 4, 1, dim);
-            // Center glyph in key (Х lives at row0 col10 — standard ЙЦУКЕН)
             c.drawTextCentered(kx + kKbKeyW / 2, ky + (kKbKeyH - 14) / 2,
                                grid[r][colIdx], 2, pri, 1);
         }
     }
 
-    c.fillChamferRect(4, 400, 110, 70, 6, dark);
-    c.drawChamferRect(4, 400, 110, 70, 6, 1, pri);
+    c.fillChamferRect(4, 398, 110, 72, 6, dark);
+    c.drawChamferRect(4, 398, 110, 72, 6, 1, pri);
     c.drawTextCentered(59, 424, modeLabel, 2, pri, 1);
-    c.fillChamferRect(120, 400, 170, 70, 6, dark);
-    c.drawChamferRect(120, 400, 170, 70, 6, 1, dim);
+    c.fillChamferRect(120, 398, 170, 72, 6, dark);
+    c.drawChamferRect(120, 398, 170, 72, 6, 1, dim);
     c.drawTextCentered(205, 424, "ПРОБЕЛ", 2, mid, 1);
-    c.fillChamferRect(296, 400, 110, 70, 6, dark);
-    c.drawChamferRect(296, 400, 110, 70, 6, 1, pri);
+    c.fillChamferRect(296, 398, 110, 72, 6, dark);
+    c.drawChamferRect(296, 398, 110, 72, 6, 1, pri);
     c.drawTextCentered(351, 424, "УДАЛ", 2, pri, 1);
 }
 
 void AiApp::runSelfTest() {
-    Serial.println("=== AI BT APP SELF-TEST (AITEST) ===");
-    char buf[32] = {};
-    size_t len = 0;
-    utf8Append(buf, len, sizeof(buf), "тест");
-    bool utfOk = (len > 0);
-    Serial.printf("[TEST] utf8Append: %s\n", utfOk ? "OK" : "FAIL");
-    Serial.printf("[TEST] BLE ready=%d connected=%d\n",
-                  _bleReady ? 1 : 0, _bleConnected ? 1 : 0);
-    Serial.printf("[TEST] UUIDs service=%s\n", NUS_SERVICE_UUID);
-    Serial.printf("[TEST] TX=%s RX=%s\n", NUS_TX_UUID, NUS_RX_UUID);
-    Serial.printf("[TEST] adv name=%s\n", BLE_ADV_NAME);
-    Serial.println("[TEST] no Wi-Fi / HTTPS in ask path");
-    Serial.printf("[TEST] OVERALL: %s\n", utfOk ? "PASS" : "FAIL");
-    Serial.println("=== AI BT APP SELF-TEST DONE ===");
+    Serial.println("=== AI SOFTAP SELF-TEST ===");
+    Serial.printf("[TEST] SoftAP active=%d BLE=%d\n", _portalActive ? 1 : 0, _bleReady ? 1 : 0);
+    Serial.printf("[TEST] SSID=%s\n", AP_SSID);
+    Serial.printf("[TEST] heap=%u\n", static_cast<unsigned>(ESP.getFreeHeap()));
+    Serial.println("=== AI SOFTAP SELF-TEST DONE ===");
 }

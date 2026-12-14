@@ -1,12 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">CGB AI</string>
-    <string name="subtitle">Часы ↔ телефон · BLE · интернет на телефоне</string>
-    <string name="connect">Подключить</string>
-    <string name="disconnect">Отключить</string>
+    <string name="subtitle">Часы SoftAP CGB-WATCH · 192.168.4.1 · BLE запасной</string>
+    <string name="connect">BLE</string>
+    <string name="disconnect">Стоп</string>
+    <string name="softap">Wi‑Fi SoftAP</string>
+    <string name="ask">Спросить</string>
     <string name="status_idle">Ожидание</string>
-    <string name="answer_placeholder">Ответ для часов появится здесь</string>
-    <string name="hint_api">Без ключа — Википедия. Опционально OpenAI sk-…</string>
+    <string name="answer_placeholder">Ответ появится здесь и уйдёт на часы</string>
+    <string name="hint_api">Класс: Wi‑Fi CGB-WATCH → SoftAP. Без ключа — Википедия. Опц. OpenAI sk-…</string>
     <string name="save_key">Сохранить ключ</string>
     <string name="api_hint">sk-… необязательно</string>
+    <string name="ask_hint">короткий вопрос: кровообращение</string>
 </resources>

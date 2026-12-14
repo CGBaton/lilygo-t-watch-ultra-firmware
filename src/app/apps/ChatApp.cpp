@@ -290,31 +290,44 @@ void ChatApp::enqueueRxFromTask(const uint8_t *mac, const uint8_t *data, int len
 bool ChatApp::startEspNow() {
     if (_radioActive) return true;
 
-    // Clean radio bring-up: WIFI_OFF first (Notes SoftAP / prior STA can leave
+    // Clean radio bring-up: WIFI_OFF first (Notes/AI SoftAP / prior STA can leave
     // the stack half-configured), then STA + ESP-NOW on channel 1.
     WiFi.persistent(false);
     WiFi.disconnect(true, true);
+    delay(20);
     WiFi.mode(WIFI_OFF);
-    delay(40);
+    delay(80);
     yield();
 
     WiFi.mode(WIFI_STA);
+    delay(50);
+    yield();
     WiFi.setSleep(false);
     WiFi.setAutoReconnect(false);
     WiFi.disconnect(false, false);
-    delay(40);
+    delay(50);
     yield();
 
+    // Promiscuous toggle forces channel apply on some IDF builds after SoftAP.
+    esp_wifi_set_promiscuous(true);
     esp_err_t chErr = esp_wifi_set_channel(CGB_CHAT_CHANNEL, WIFI_SECOND_CHAN_NONE);
+    esp_wifi_set_promiscuous(false);
     if (chErr != ESP_OK) {
         Serial.printf("[CHAT] set_channel failed (%d), retrying after WIFI_OFF\n", static_cast<int>(chErr));
         WiFi.mode(WIFI_OFF);
-        delay(30);
+        delay(60);
         WiFi.mode(WIFI_STA);
-        delay(30);
+        delay(50);
+        esp_wifi_set_promiscuous(true);
         esp_wifi_set_channel(CGB_CHAT_CHANNEL, WIFI_SECOND_CHAN_NONE);
+        esp_wifi_set_promiscuous(false);
     }
     esp_read_mac(_myMac, ESP_MAC_WIFI_STA);
+
+    // Clear any stale ESP-NOW state left by ESP app / prior session.
+    esp_now_deinit();
+    delay(20);
+    yield();
 
     if (esp_now_init() != ESP_OK) {
         Serial.println("[CHAT] esp_now_init FAILED");
@@ -709,19 +722,19 @@ void ChatApp::utf8Append(char *buf, size_t &len, size_t cap, const char *utf8Str
 // =============================================================================
 
 void ChatApp::onEnter(HardwareManager &hw) {
-    // Root cause of SD+CHAT reboot: shared SPI SD driver / ALDO1 left active
-    // while Wi‑Fi/ESP-NOW initializes. Always release SD before radio bring-up.
+    // Root cause of SD+CHAT reboot: shared SPI SD / ALDO1 + SoftAP/BLE left active
+    // while Wi‑Fi/ESP-NOW initializes. Release SD, settle heap, radio last.
     SdManager::instance().releaseForRadio(hw);
+    delay(50);
     yield();
+
+    Serial.printf("[CHAT] onEnter heap=%u largest=%u\n",
+                  static_cast<unsigned>(ESP.getFreeHeap()),
+                  static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
 
     ensureThreadsAllocated();
     loadNickname();
-
-    // Load persisted LittleFS conversations once (never wipes RAM history across app switches!)
-    if (!_fsLoaded) {
-        loadAllSavedFromFs();
-        yield();
-    }
+    yield();
 
     // Strict mutual presence: clear live ONLINE flags until peers respond right now
     for (int i = 0; i < _peerCount; ++i) {
@@ -733,8 +746,18 @@ void ChatApp::onEnter(HardwareManager &hw) {
     _lastPresenceCheck = millis();
     _dirty            = true;
 
+    // Bring up ESP-NOW BEFORE LittleFS history load (reduces peak stack/heap during
+    // the fragile WIFI_OFF → STA transition that used to reboot with SD present).
     if (startEspNow()) {
         startDiscoveryBurst();
+    }
+    yield();
+
+    // Defer history load until radio is up (LittleFS is internal flash — OK after Wi‑Fi).
+    if (!_fsLoaded) {
+        loadAllSavedFromFs();
+        yield();
+        _dirty = true;
     }
 }
 

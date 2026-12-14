@@ -19,6 +19,12 @@ import android.bluetooth.le.ScanSettings;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
+import android.net.wifi.WifiInfo;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -31,6 +37,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
@@ -59,11 +66,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 
 /**
- * Companion: phone BLE central ↔ watch Nordic UART thin client.
- * Protocol: watch notifies Q:&lt;text&gt;\n ; phone writes A:&lt;chunk&gt;\n or E:&lt;err&gt;\n
- *
- * AI without key: Wikipedia search+extract. Optional OpenAI key.
- * BLE writes are UTF-8 boundary-safe (no mid-Cyrillic splits).
+ * Companion: SoftAP HTTP primary (CGB-WATCH / 192.168.4.1) + optional BLE.
+ * SoftAP: poll /api/ai/pending, POST /api/ai/answer. Phone keeps cellular for wiki/LLM.
+ * BLE: watch notifies Q:&lt;text&gt;\n ; phone writes A:&lt;chunk&gt;\n or E:&lt;err&gt;\n
  */
 public class MainActivity extends AppCompatActivity {
 
@@ -73,6 +78,8 @@ public class MainActivity extends AppCompatActivity {
     public static final UUID CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
 
     private static final String ADV_NAME = "CGB-AI";
+    private static final String WATCH_AP = "CGB-WATCH";
+    private static final String SOFTAP_BASE = "http://192.168.4.1";
     private static final String PREFS = "cgb_ai_bt";
     private static final String KEY_OPENAI = "openai_key";
     private static final int REQ_PERMS = 42;
@@ -85,8 +92,11 @@ public class MainActivity extends AppCompatActivity {
     private TextView answerText;
     private TextView logText;
     private EditText apiKeyEdit;
+    private EditText askEdit;
     private Button btnConnect;
     private Button btnDisconnect;
+    private Button btnSoftAp;
+    private Button btnAsk;
     private boolean notifyReady;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -104,6 +114,13 @@ public class MainActivity extends AppCompatActivity {
     private BluetoothGattCharacteristic txChar;
     private boolean scanning;
     private boolean connected;
+    private boolean softApMode;
+    private boolean softApBusy;
+    private long lastSoftApQid = -1;
+    private Network softApNetwork;
+    private Network cellularNetwork;
+    private ConnectivityManager.NetworkCallback softApCb;
+    private ConnectivityManager.NetworkCallback cellCb;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -114,8 +131,11 @@ public class MainActivity extends AppCompatActivity {
         answerText = findViewById(R.id.answerText);
         logText = findViewById(R.id.logText);
         apiKeyEdit = findViewById(R.id.apiKeyEdit);
+        askEdit = findViewById(R.id.askEdit);
         btnConnect = findViewById(R.id.btnConnect);
         btnDisconnect = findViewById(R.id.btnDisconnect);
+        btnSoftAp = findViewById(R.id.btnSoftAp);
+        btnAsk = findViewById(R.id.btnAsk);
         Button btnSaveKey = findViewById(R.id.btnSaveKey);
 
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
@@ -124,8 +144,10 @@ public class MainActivity extends AppCompatActivity {
         BluetoothManager bm = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
         btAdapter = bm != null ? bm.getAdapter() : null;
 
+        btnSoftAp.setOnClickListener(v -> startSoftApMode());
         btnConnect.setOnClickListener(v -> startConnectFlow());
         btnDisconnect.setOnClickListener(v -> disconnectAll());
+        btnAsk.setOnClickListener(v -> askFromPhoneUi());
         btnSaveKey.setOnClickListener(v -> {
             String k = apiKeyEdit.getText() != null ? apiKeyEdit.getText().toString().trim() : "";
             sp.edit().putString(KEY_OPENAI, k).apply();
@@ -134,17 +156,257 @@ public class MainActivity extends AppCompatActivity {
         });
 
         setStatus("Ожидание");
-        log("Откройте AI на часах (CGB-AI), затем Подключить. Без ключа — Википедия.");
+        log("Класс: Wi‑Fi CGB-WATCH → SoftAP. Или Chrome http://192.168.4.1. BLE — запасной.");
+        bindCellularForAi();
+    }
+
+    private void bindCellularForAi() {
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) return;
+        try {
+            NetworkRequest req = new NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    .build();
+            cellCb = new ConnectivityManager.NetworkCallback() {
+                @Override public void onAvailable(@NonNull Network network) {
+                    cellularNetwork = network;
+                }
+                @Override public void onLost(@NonNull Network network) {
+                    if (network.equals(cellularNetwork)) cellularNetwork = null;
+                }
+            };
+            cm.requestNetwork(req, cellCb);
+        } catch (Exception e) {
+            log("cellular bind: " + e.getMessage());
+        }
+    }
+
+    private void startSoftApMode() {
+        stopSoftApMode();
+        disconnectBleOnly();
+        softApMode = true;
+        lastSoftApQid = -1;
+        setStatus("SoftAP: ищем CGB-WATCH…");
+        log("Подключите телефон к Wi‑Fi CGB-WATCH (откройте AI на часах).");
+        toast("Wi‑Fi → CGB-WATCH, мобильные данные ON");
+
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm != null) {
+            try {
+                NetworkRequest req = new NetworkRequest.Builder()
+                        .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                        .build();
+                softApCb = new ConnectivityManager.NetworkCallback() {
+                    @Override public void onAvailable(@NonNull Network network) {
+                        softApNetwork = network;
+                        ui.post(() -> setStatus("SoftAP: Wi‑Fi OK → опрос часов"));
+                    }
+                    @Override public void onLost(@NonNull Network network) {
+                        if (network.equals(softApNetwork)) softApNetwork = null;
+                    }
+                };
+                cm.requestNetwork(req, softApCb);
+            } catch (Exception e) {
+                log("softap bind: " + e.getMessage());
+            }
+        }
+        ui.post(softApPollRunnable);
+    }
+
+    private final Runnable softApPollRunnable = new Runnable() {
+        @Override public void run() {
+            if (!softApMode) return;
+            net.execute(() -> {
+                try {
+                    pollSoftApOnce();
+                } catch (Exception e) {
+                    ui.post(() -> setStatus("SoftAP: " + truncate(e.getMessage(), 40)));
+                }
+                if (softApMode) ui.postDelayed(softApPollRunnable, 1200);
+            });
+        }
+    };
+
+    private void pollSoftApOnce() throws Exception {
+        String ssid = currentWifiSsid();
+        if (ssid != null && !ssid.contains(WATCH_AP) && softApNetwork == null) {
+            ui.post(() -> setStatus("SoftAP: подключитесь к CGB-WATCH (сейчас " + ssid + ")"));
+            return;
+        }
+        String body = softApGet(SOFTAP_BASE + "/api/ai/pending");
+        if (body == null || body.isEmpty()) {
+            ui.post(() -> setStatus("SoftAP: нет ответа 192.168.4.1 — откройте AI на часах"));
+            return;
+        }
+        JSONObject jo = new JSONObject(body);
+        boolean pending = jo.optBoolean("pending", false);
+        long qid = jo.optLong("qid", 0);
+        String query = jo.optString("query", "").trim();
+        int clients = jo.optInt("clients", 0);
+        ui.post(() -> setStatus("SoftAP OK · clients " + clients + (pending ? " · Q!" : "")));
+        if (!pending || query.isEmpty() || softApBusy) return;
+        if (qid == lastSoftApQid) return;
+        lastSoftApQid = qid;
+        softApBusy = true;
+        ui.post(() -> {
+            askEdit.setText(query);
+            log("Watch Q: " + query);
+            setStatus("SoftAP: отвечаем…");
+        });
+        try {
+            String answer = askAi(query);
+            if (TextUtils.isEmpty(answer)) throw new Exception("пустой ответ");
+            String safe = sanitizeForWatch(answer);
+            softApPostAnswer(safe);
+            ui.post(() -> {
+                answerText.setText(safe);
+                setStatus("SoftAP: ответ на часы");
+                log("A: " + truncate(safe, 200));
+            });
+        } catch (Exception e) {
+            ui.post(() -> {
+                setStatus("SoftAP AI err");
+                answerText.setText("Ошибка: " + e.getMessage());
+                log("E: " + e.getMessage());
+            });
+        } finally {
+            softApBusy = false;
+        }
+    }
+
+    private void askFromPhoneUi() {
+        String q = askEdit.getText() != null ? askEdit.getText().toString().trim() : "";
+        if (q.isEmpty()) {
+            toast("Введите вопрос");
+            return;
+        }
+        setStatus("Спрашиваем…");
+        net.execute(() -> {
+            try {
+                String answer = askAi(q);
+                if (TextUtils.isEmpty(answer)) throw new Exception("пустой ответ");
+                String safe = sanitizeForWatch(answer);
+                if (softApMode) {
+                    try { softApPostAnswer(safe); } catch (Exception e) {
+                        ui.post(() -> log("post watch: " + e.getMessage()));
+                    }
+                    try { softApPostAskMirror(q); } catch (Exception ignored) {}
+                } else if (connected && notifyReady) {
+                    sendAnswerChunks(safe);
+                }
+                ui.post(() -> {
+                    answerText.setText(safe);
+                    setStatus(softApMode ? "Ответ + SoftAP" : (connected ? "Ответ + BLE" : "Ответ (локально)"));
+                    log("A: " + truncate(safe, 200));
+                });
+            } catch (Exception e) {
+                ui.post(() -> {
+                    setStatus("Ошибка AI");
+                    answerText.setText("Ошибка: " + e.getMessage());
+                    log("E: " + e.getMessage());
+                });
+            }
+        });
+    }
+
+    @Nullable
+    private String currentWifiSsid() {
+        try {
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wm == null) return null;
+            WifiInfo info = wm.getConnectionInfo();
+            if (info == null) return null;
+            String s = info.getSSID();
+            if (s == null) return null;
+            return s.replace("\"", "");
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private String softApGet(String urlStr) throws Exception {
+        URL u = new URL(urlStr);
+        HttpURLConnection c;
+        if (softApNetwork != null) {
+            c = (HttpURLConnection) softApNetwork.openConnection(u);
+        } else {
+            c = (HttpURLConnection) u.openConnection();
+        }
+        c.setConnectTimeout(4000);
+        c.setReadTimeout(6000);
+        c.setRequestProperty("Accept", "application/json");
+        int code = c.getResponseCode();
+        InputStream is = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
+        String body = readStream(is);
+        if (code < 200 || code >= 300) throw new Exception("HTTP " + code);
+        return body;
+    }
+
+    private void softApPostAnswer(String answer) throws Exception {
+        softApPostForm(SOFTAP_BASE + "/api/ai/answer", "answer", answer);
+    }
+
+    private void softApPostAskMirror(String q) throws Exception {
+        softApPostForm(SOFTAP_BASE + "/api/ai/ask_phone", "q", q);
+    }
+
+    private void softApPostForm(String urlStr, String key, String value) throws Exception {
+        byte[] body = (key + "=" + URLEncoder.encode(value, "UTF-8")).getBytes(StandardCharsets.UTF_8);
+        URL u = new URL(urlStr);
+        HttpURLConnection c;
+        if (softApNetwork != null) {
+            c = (HttpURLConnection) softApNetwork.openConnection(u);
+        } else {
+            c = (HttpURLConnection) u.openConnection();
+        }
+        c.setConnectTimeout(5000);
+        c.setReadTimeout(8000);
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
+        try (OutputStream os = c.getOutputStream()) {
+            os.write(body);
+        }
+        int code = c.getResponseCode();
+        if (code < 200 || code >= 300) throw new Exception("POST HTTP " + code);
+    }
+
+    private void stopSoftApMode() {
+        softApMode = false;
+        softApBusy = false;
+        ui.removeCallbacks(softApPollRunnable);
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm != null && softApCb != null) {
+            try { cm.unregisterNetworkCallback(softApCb); } catch (Exception ignored) {}
+            softApCb = null;
+        }
+        softApNetwork = null;
+    }
+
+    private void disconnectBleOnly() {
+        stopScan();
+        connected = false;
+        notifyReady = false;
+        if (gatt != null) {
+            try { gatt.disconnect(); } catch (Exception ignored) {}
+            try { gatt.close(); } catch (Exception ignored) {}
+            gatt = null;
+        }
+        rxChar = null;
+        txChar = null;
+        synchronized (qAcc) { qAcc.setLength(0); }
     }
 
     private void startConnectFlow() {
+        stopSoftApMode();
         if (!ensurePermissions()) return;
         if (btAdapter == null || !btAdapter.isEnabled()) {
             toast("Включите Bluetooth");
             setStatus("Статус: BT выключен");
             return;
         }
-        disconnectAll();
+        disconnectBleOnly();
         startScan();
     }
 
@@ -447,11 +709,12 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private String askAi(String query) throws Exception {
+        String q = normalizeQuery(query);
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
         String key = sp.getString(KEY_OPENAI, "");
         if (key != null && key.startsWith("sk-")) {
             try {
-                String oai = askOpenAi(query, key);
+                String oai = askOpenAi(q, key);
                 if (!TextUtils.isEmpty(oai)) return oai;
             } catch (Exception e) {
                 ui.post(() -> log("OpenAI: " + e.getMessage()));
@@ -460,7 +723,7 @@ public class MainActivity extends AppCompatActivity {
 
         // 1) Local arithmetic: "2+2", "15*12", "сколько будет 7-3"
         try {
-            String math = tryLocalMath(query);
+            String math = tryLocalMath(q);
             if (!TextUtils.isEmpty(math)) {
                 ui.post(() -> log("math local"));
                 return math;
@@ -469,9 +732,20 @@ public class MainActivity extends AppCompatActivity {
             ui.post(() -> log("math: " + e.getMessage()));
         }
 
-        // 2) Free LLM (no key) — factual short answer, not wiki dump
+        // 2) Fuzzy Wikipedia first for short classroom topics (кровообращение etc.)
         try {
-            String llm = askPollinations(query);
+            String wiki = askWikipediaFuzzy("ru", q, 700);
+            if (!TextUtils.isEmpty(wiki) && !looksLikeBiography(wiki)) {
+                ui.post(() -> log("wiki fuzzy"));
+                return wiki;
+            }
+        } catch (Exception e) {
+            ui.post(() -> log("WikiF: " + e.getMessage()));
+        }
+
+        // 3) Free LLM — short messy RU OK
+        try {
+            String llm = askPollinations(q);
             if (!TextUtils.isEmpty(llm)) {
                 ui.post(() -> log("pollinations"));
                 return llm;
@@ -480,10 +754,10 @@ public class MainActivity extends AppCompatActivity {
             ui.post(() -> log("LLM: " + e.getMessage()));
         }
 
-        // 3) Theorem/formula-focused Wikipedia (prefer statement, skip biography)
-        if (looksLikeFormulaOrTheorem(query)) {
+        // 4) Theorem/formula-focused Wikipedia
+        if (looksLikeFormulaOrTheorem(q)) {
             try {
-                String fact = askWikipediaFormula(query);
+                String fact = askWikipediaFormula(q);
                 if (!TextUtils.isEmpty(fact)) {
                     ui.post(() -> log("wiki formula"));
                     return fact;
@@ -493,9 +767,9 @@ public class MainActivity extends AppCompatActivity {
             }
         }
 
-        // 4) DuckDuckGo Instant Answer (often has real statement for EN math)
+        // 5) DuckDuckGo Instant Answer
         try {
-            String ddg = askDuckDuckGo(query);
+            String ddg = askDuckDuckGo(q);
             if (!TextUtils.isEmpty(ddg) && !looksLikeBiography(ddg)) {
                 ui.post(() -> log("ddg"));
                 return ddg;
@@ -504,15 +778,114 @@ public class MainActivity extends AppCompatActivity {
             ui.post(() -> log("DDG: " + e.getMessage()));
         }
 
-        // 5) Generic Wikipedia last
-        try {
-            String wikiRu = askWikipediaSearchExtract("ru", query, 500, true);
-            if (!TextUtils.isEmpty(wikiRu) && !looksLikeBiography(wikiRu)) return wikiRu;
-        } catch (Exception e) {
-            ui.post(() -> log("Wiki RU: " + e.getMessage()));
+        // 6) Expand short topic + retry wiki
+        if (q.length() < 48) {
+            try {
+                String wiki2 = askWikipediaFuzzy("ru", "что такое " + q, 700);
+                if (!TextUtils.isEmpty(wiki2) && !looksLikeBiography(wiki2)) return wiki2;
+            } catch (Exception e) {
+                ui.post(() -> log("Wiki2: " + e.getMessage()));
+            }
         }
 
-        return "Не нашёл краткий ответ. Для фактов/формул уточните запрос или добавьте OpenAI ключ.";
+        return "Не нашёл краткий ответ по «" + truncate(q, 40)
+                + "». Проверьте мобильный интернет или добавьте OpenAI ключ.";
+    }
+
+    /** Trim / collapse spaces; keep Cyrillic typos as-is for fuzzy wiki. */
+    private static String normalizeQuery(String query) {
+        if (query == null) return "";
+        String s = query.trim().replace('\u00A0', ' ');
+        s = s.replaceAll("\\s+", " ");
+        return s;
+    }
+
+    private static int titleScore(String query, String title) {
+        if (query == null || title == null) return 0;
+        String a = query.toLowerCase(Locale.ROOT).trim();
+        String b = title.toLowerCase(Locale.ROOT).trim();
+        if (a.isEmpty() || b.isEmpty()) return 0;
+        if (b.equals(a)) return 100;
+        if (b.contains(a) || a.contains(b)) return 80;
+        int hit = 0;
+        for (String w : a.split(" ")) {
+            if (w.length() > 2 && b.contains(w)) hit++;
+        }
+        // crude edit distance bonus for short single-token typos
+        if (!a.contains(" ") && !b.contains(" ") && a.length() >= 4 && b.length() >= 4) {
+            int d = levenshtein(a, b);
+            if (d <= 2) return 75 - d * 10;
+            if (d <= 3) return 40;
+        }
+        return hit * 18;
+    }
+
+    private static int levenshtein(String a, String b) {
+        int n = a.length(), m = b.length();
+        int[] prev = new int[m + 1];
+        int[] cur = new int[m + 1];
+        for (int j = 0; j <= m; j++) prev[j] = j;
+        for (int i = 1; i <= n; i++) {
+            cur[0] = i;
+            for (int j = 1; j <= m; j++) {
+                int cost = a.charAt(i - 1) == b.charAt(j - 1) ? 0 : 1;
+                cur[j] = Math.min(Math.min(cur[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost);
+            }
+            int[] tmp = prev; prev = cur; cur = tmp;
+        }
+        return prev[m];
+    }
+
+    /** OpenSearch + extract; tolerant of short / typo-ish RU classroom topics. */
+    private String askWikipediaFuzzy(String lang, String query, int exchars) throws Exception {
+        String openUrl = "https://" + lang + ".wikipedia.org/w/api.php"
+                + "?action=opensearch&search=" + URLEncoder.encode(query, "UTF-8")
+                + "&limit=8&namespace=0&format=json";
+        String openBody = httpGet(openUrl);
+        JSONArray arr = new JSONArray(openBody);
+        if (arr.length() < 2) return null;
+        JSONArray titles = arr.getJSONArray(1);
+        if (titles.length() == 0) {
+            // fallback classic generator search
+            return askWikipediaSearchExtract(lang, query, exchars, true);
+        }
+        List<String> ranked = new ArrayList<>();
+        for (int i = 0; i < titles.length(); i++) {
+            ranked.add(titles.getString(i));
+        }
+        ranked.sort((x, y) -> Integer.compare(titleScore(query, y), titleScore(query, x)));
+        for (int i = 0; i < Math.min(5, ranked.size()); i++) {
+            String title = ranked.get(i);
+            String extract = fetchWikiExtract(lang, title, exchars, true);
+            if (!TextUtils.isEmpty(extract)) {
+                if (looksLikeBiography(extract) && !looksLikeFormulaOrTheorem(query)) {
+                    continue;
+                }
+                return title + ": " + extract;
+            }
+        }
+        return askWikipediaSearchExtract(lang, query, exchars, true);
+    }
+
+    private String fetchWikiExtract(String lang, String title, int exchars, boolean introOnly) throws Exception {
+        String url = "https://" + lang + ".wikipedia.org/w/api.php"
+                + "?action=query&prop=extracts"
+                + (introOnly ? "&exintro=1" : "")
+                + "&explaintext=1&exchars=" + exchars
+                + "&titles=" + URLEncoder.encode(title, "UTF-8")
+                + "&format=json&redirects=1&utf8=1";
+        String body = httpGet(url);
+        JSONObject jo = new JSONObject(body);
+        JSONObject queryObj = jo.optJSONObject("query");
+        if (queryObj == null) return null;
+        JSONObject pages = queryObj.optJSONObject("pages");
+        if (pages == null || pages.length() == 0) return null;
+        JSONArray names = pages.names();
+        if (names == null || names.length() == 0) return null;
+        JSONObject page = pages.optJSONObject(names.getString(0));
+        if (page == null) return null;
+        String extract = page.optString("extract", "").trim();
+        return extract.isEmpty() ? null : extract;
     }
 
     private static boolean looksLikeFormulaOrTheorem(String q) {
@@ -622,15 +995,15 @@ public class MainActivity extends AppCompatActivity {
 
     /** Free text LLM via pollinations.ai (no API key). May 402 under load — then null. */
     private String askPollinations(String query) throws Exception {
-        String prompt = "Ответь кратко по-русски (2-5 предложений). "
-                + "Если вопрос про теорему/формулу — дай формулировку и формулы, без биографии автора. "
-                + "Если арифметика — только результат. Без markdown.\nВопрос: " + query;
+        String prompt = "Ответь кратко по-русски (2-5 предложений) для школьника. "
+                + "Короткие темы и опечатки нормальны — угадай тему (например кровообращение). "
+                + "Если теорема/формула — формулировка без биографии. Арифметика — только результат. Без markdown.\nТема: " + query;
         String url = "https://text.pollinations.ai/" + URLEncoder.encode(prompt, "UTF-8");
         URL u = new URL(url);
-        HttpURLConnection c = (HttpURLConnection) u.openConnection();
+        HttpURLConnection c = openAiHttp(u);
         c.setConnectTimeout(10000);
         c.setReadTimeout(35000);
-        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.3 (Android; T-Watch)");
+        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.5 (Android; SoftAP)");
         c.setRequestProperty("Accept", "text/plain");
         int code = c.getResponseCode();
         InputStream is = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
@@ -740,9 +1113,14 @@ public class MainActivity extends AppCompatActivity {
         return null;
     }
 
+    private HttpURLConnection openAiHttp(URL u) throws Exception {
+        if (cellularNetwork != null) return (HttpURLConnection) cellularNetwork.openConnection(u);
+        return (HttpURLConnection) u.openConnection();
+    }
+
     private String askOpenAi(String query, String key) throws Exception {
         URL u = new URL("https://api.openai.com/v1/chat/completions");
-        HttpURLConnection c = (HttpURLConnection) u.openConnection();
+        HttpURLConnection c = openAiHttp(u);
         c.setConnectTimeout(12000);
         c.setReadTimeout(30000);
         c.setRequestMethod("POST");
@@ -753,8 +1131,9 @@ public class MainActivity extends AppCompatActivity {
         req.put("model", "gpt-4o-mini");
         JSONArray messages = new JSONArray();
         messages.put(new JSONObject().put("role", "system")
-                .put("content", "Отвечай кратко на русском. Для теорем/формул — формулировка и формулы, "
-                        + "без биографии. Для арифметики — только результат. Без markdown."));
+                .put("content", "Отвечай кратко на русском для школьника. Короткие темы и опечатки ок — "
+                        + "угадай смысл. Для теорем/формул — формулировка без биографии. "
+                        + "Арифметика — только результат. Без markdown."));
         messages.put(new JSONObject().put("role", "user").put("content", query));
         req.put("messages", messages);
         byte[] payload = req.toString().getBytes(StandardCharsets.UTF_8);
@@ -780,11 +1159,17 @@ public class MainActivity extends AppCompatActivity {
 
     private String httpGetInternal(String urlStr, boolean throwOnHttpError) throws Exception {
         URL u = new URL(urlStr);
-        HttpURLConnection c = (HttpURLConnection) u.openConnection();
+        // Prefer cellular while SoftAP has no upstream internet.
+        HttpURLConnection c;
+        if (cellularNetwork != null) {
+            c = (HttpURLConnection) cellularNetwork.openConnection(u);
+        } else {
+            c = (HttpURLConnection) u.openConnection();
+        }
         c.setConnectTimeout(12000);
         c.setReadTimeout(18000);
         c.setInstanceFollowRedirects(true);
-        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.1 (Android; T-Watch Ultra BLE)");
+        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.5 (Android; SoftAP+BLE)");
         c.setRequestProperty("Accept", "application/json");
         c.setRequestProperty("Accept-Language", "ru,en;q=0.8");
         int code = c.getResponseCode();
@@ -892,17 +1277,8 @@ public class MainActivity extends AppCompatActivity {
 
     @SuppressLint("MissingPermission")
     private void disconnectAll() {
-        stopScan();
-        connected = false;
-        notifyReady = false;
-        if (gatt != null) {
-            try { gatt.disconnect(); } catch (Exception ignored) {}
-            try { gatt.close(); } catch (Exception ignored) {}
-            gatt = null;
-        }
-        rxChar = null;
-        txChar = null;
-        synchronized (qAcc) { qAcc.setLength(0); }
+        stopSoftApMode();
+        disconnectBleOnly();
         setStatus("Статус: отключено");
     }
 
@@ -928,6 +1304,11 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         disconnectAll();
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm != null && cellCb != null) {
+            try { cm.unregisterNetworkCallback(cellCb); } catch (Exception ignored) {}
+            cellCb = null;
+        }
         net.shutdownNow();
         super.onDestroy();
     }

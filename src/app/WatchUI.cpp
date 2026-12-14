@@ -143,22 +143,34 @@ void WatchUI::switchScreen(Screen next) {
         } else if (next == Screen::SD_MEMORY) {
             SdManager::instance().requestMount(_hw);
         } else if (next == Screen::APP_WIFI) {
+            _aiApp.stopAllRadios();
             SdManager::instance().releaseForRadio(_hw);
             _wifiApp.onEnter();
         } else if (next == Screen::APP_CHAT) {
+            // SoftAP/BLE + shared SPI SD must be fully down before ESP-NOW.
+            _aiApp.stopAllRadios();
+            SdManager::instance().releaseForRadio(_hw);
+            delay(40);
+            yield();
             _chatApp.onEnter(_hw);
         } else if (next == Screen::APP_ESP) {
+            _aiApp.stopAllRadios();
+            SdManager::instance().releaseForRadio(_hw);
+            delay(30);
             _espApp.onEnter(_hw, _themes);
         } else if (next == Screen::APP_LORA) {
+            _aiApp.stopAllRadios();
             SdManager::instance().releaseForRadio(_hw);
             _loraApp.onEnter(_hw);
         } else if (next == Screen::APP_RFSCAN) {
+            _aiApp.stopAllRadios();
             SdManager::instance().releaseForRadio(_hw);
             _rfScanApp.onEnter(_hw);
         } else if (next == Screen::APP_NOTES) {
+            _aiApp.stopAllRadios();
             _notesApp.onEnter(_hw);
         } else if (next == Screen::APP_AI) {
-            _aiApp.onEnter();
+            _aiApp.onEnter(_hw);
         }
 
         _hw.consumeTouchUntilRelease(200);
@@ -213,8 +225,8 @@ void WatchUI::update() {
                 _dirty = true;
             }
         }
-        // Pump BLE while awake even off AI UI (persist link across calc ↔ AI).
-        if (_aiApp.bleRunning()) {
+        // SoftAP DNS/HTTP must be pumped while AI portal is up; BLE only if fallback.
+        if (_screen == Screen::APP_AI || _aiApp.softApActive() || _aiApp.bleRunning()) {
             if (_aiApp.update() && _screen == Screen::APP_AI) {
                 _dirty = true;
             }
@@ -269,6 +281,7 @@ void WatchUI::update() {
     if (!_hw.isScreenAsleep()) {
         uint16_t timeoutSec = _themes.sleepTimeoutSec();
         bool keepAwake = (_screen == Screen::APP_NOTES && _notesApp.isPortalRunning()) ||
+                         (_screen == Screen::APP_AI && _aiApp.blocksAutoSleep()) ||
                          (_screen == Screen::APP_ESP && _espApp.isTorchActive());
         if (timeoutSec > 0 && !keepAwake && !hadTouchEvent && !_hw.isTouching() && !_dirty) {
             const uint32_t checkNow = millis();
@@ -360,7 +373,7 @@ void WatchUI::handleTouch(const TouchEvent &ev) {
             else _dirty = true;
             break;
         case Screen::APP_AI:
-            // AI uses BLE phone bridge (no Wi‑Fi hotspot). WifiApp SoftAP HTML unchanged.
+            // AI SoftAP (CGB-WATCH) primary; BLE optional fallback.
             if (_aiApp.handleTouch(ev)) {
                 switchScreen(Screen::APPS_GRID);
             } else {

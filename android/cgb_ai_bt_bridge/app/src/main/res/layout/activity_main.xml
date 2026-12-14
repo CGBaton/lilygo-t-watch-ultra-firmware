@@ -76,15 +76,23 @@
             android:textSize="15sp"
             android:fontFamily="monospace" />
 
-        <LinearLayout
+        <Button
+            android:id="@+id/btnSoftAp"
+            style="@style/CgbButton"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="14dp"
+            android:text="@string/softap" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
             android:orientation="horizontal">
 
             <Button
                 android:id="@+id/btnConnect"
-                style="@style/CgbButton"
+                style="@style/CgbButton.Outline"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
@@ -102,6 +110,29 @@
                 android:layout_weight="1"
                 android:text="@string/disconnect" />
         </LinearLayout>
+
+        <EditText
+            android:id="@+id/askEdit"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:background="@drawable/bg_panel"
+            android:hint="@string/ask_hint"
+            android:textColorHint="@color/cgb_dim"
+            android:textColor="@color/cgb_fg"
+            android:padding="14dp"
+            android:inputType="text"
+            android:importantForAutofill="no"
+            android:fontFamily="monospace"
+            android:textSize="16sp" />
+
+        <Button
+            android:id="@+id/btnAsk"
+            style="@style/CgbButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="@string/ask" />
 
         <TextView
             android:layout_width="wrap_content"
