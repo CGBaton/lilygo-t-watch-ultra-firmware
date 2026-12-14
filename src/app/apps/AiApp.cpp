@@ -5,6 +5,8 @@
 #include <NimBLEDevice.h>
 #include <WiFi.h>
 #include <esp_heap_caps.h>
+#include <esp_netif.h>
+#include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/portmacro.h>
 #include <stdio.h>
@@ -83,9 +85,9 @@ class AiBleRxCallbacks : public NimBLECharacteristicCallbacks {
 static AiBleServerCallbacks g_serverCb;
 static AiBleRxCallbacks g_rxCb;
 
-// SoftAP Chrome portal = ONLY classroom AI path (same Wi‑Fi as photo notes).
-// SoftAP has no upstream; Xiaomi usually keeps LTE for non-local HTTPS when
-// mobile data stays on — browser fetch → pollinations, then POST answer to watch.
+// SoftAP Chrome portal = ONLY classroom AI path (same SSID as photo notes).
+// Critical: do NOT captive-DNS-hijack (* → 192.168.4.1). That made Chrome resolve
+// pollinations.ai to the watch and blocked LTE. SoftAP is local-only; WAN = mobile data.
 static const char kAiPortalHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -118,8 +120,8 @@ textarea:focus{border-color:#fff}
 </head>
 <body>
 <div class="hdr"><div class="logo">CGB AI</div><div class="sub">SoftAP · Chrome</div></div>
-<div class="hint">Wi‑Fi <b>CGB-WATCH</b> · откройте в <b>Chrome</b>: <a href="http://192.168.4.1/">192.168.4.1</a>. Оставьте <b>мобильные данные</b> включёнными (SoftAP без интернета — ответ идёт через LTE).</div>
-<div class="tip" id="tip">Нет сети до модели. Xiaomi: мобильные данные ON · «умный выбор сети» / не запрещать интернет при Wi‑Fi без сети · откройте эту страницу в Chrome.</div>
+<div class="hint">Wi‑Fi <b>CGB-WATCH</b> · вручную в <b>Chrome</b>: <a href="http://192.168.4.1/">http://192.168.4.1/</a>. Статус «без интернета» на Wi‑Fi — <b>нормально</b>: модель идёт через <b>мобильные данные</b>.</div>
+<div class="tip" id="tip">Модель недоступна. Мобильные данные ON. Xiaomi: умный выбор сети / не запрещать интернет при Wi‑Fi без сети. Откройте именно http://192.168.4.1/ в Chrome.</div>
 <div class="stat" id="st">…</div>
 <div class="card">
   <h2>Вопрос</h2>
@@ -135,7 +137,7 @@ textarea:focus{border-color:#fff}
 </div>
 <script>
 const $=id=>document.getElementById(id);
-const TIP='Нет сети до модели. Xiaomi: мобильные данные ON · «умный выбор сети» / не запрещать интернет при Wi‑Fi без сети · Chrome.';
+const TIP='Модель недоступна. Мобильные данные ON. Xiaomi: умный выбор сети / не запрещать интернет при Wi‑Fi без сети. URL: http://192.168.4.1/';
 let busy=false, lastQid=-1;
 
 function setMsg(t){$('m').textContent=t||'';}
@@ -447,6 +449,23 @@ void AiApp::refreshStatus() {
     snprintf(_status, sizeof(_status), "RADIO OFF");
 }
 
+void AiApp::softApPreferPhoneLte() {
+    // SoftAP must look like a local-only LAN so Android keeps LTE for WAN.
+    // Clear AP DNS so DHCP does not force the phone to resolve LLM hosts via SoftAP.
+    esp_netif_t *ap = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+    if (!ap) {
+        Serial.println("[AI] SoftAP netif WIFI_AP_DEF missing");
+        return;
+    }
+    esp_netif_dns_info_t dns = {};
+    dns.ip.type = ESP_IPADDR_TYPE_V4;
+    dns.ip.u_addr.ip4.addr = 0; // 0.0.0.0 — do not advertise SoftAP as resolver
+    esp_err_t e1 = esp_netif_set_dns_info(ap, ESP_NETIF_DNS_MAIN, &dns);
+    esp_err_t e2 = esp_netif_set_dns_info(ap, ESP_NETIF_DNS_BACKUP, &dns);
+    Serial.printf("[AI] SoftAP DNS clear main=%d backup=%d (LTE for WAN)\n",
+                  static_cast<int>(e1), static_cast<int>(e2));
+}
+
 bool AiApp::startSoftAp() {
     if (_portalActive) return true;
 
@@ -464,6 +483,7 @@ bool AiApp::startSoftAp() {
 
     IPAddress ip(192, 168, 4, 1);
     IPAddress mask(255, 255, 255, 0);
+    // Gateway = SoftAP IP (local only). No wildcard DNS — that killed LTE for HTTPS.
     WiFi.softAPConfig(ip, ip, mask);
     bool apOk = WiFi.softAP(AP_SSID, nullptr, 6, 0, 4);
     if (!apOk) {
@@ -472,8 +492,7 @@ bool AiApp::startSoftAp() {
         return false;
     }
 
-    _dns.setErrorReplyCode(DNSReplyCode::NoError);
-    _dns.start(53, "*", ip);
+    softApPreferPhoneLte();
     registerWebRoutes();
     _web.begin();
 
@@ -483,7 +502,7 @@ bool AiApp::startSoftAp() {
     _lastStatusMs = millis();
     refreshStatus();
     _dirty = true;
-    Serial.printf("[AI] SoftAP ACTIVE SSID=%s IP=%s heap=%u\n",
+    Serial.printf("[AI] SoftAP ACTIVE SSID=%s IP=%s (no captive DNS) heap=%u\n",
                   AP_SSID, WiFi.softAPIP().toString().c_str(),
                   static_cast<unsigned>(ESP.getFreeHeap()));
     return true;
@@ -492,7 +511,6 @@ bool AiApp::startSoftAp() {
 void AiApp::stopSoftAp() {
     if (!_portalActive) return;
     _web.stop();
-    _dns.stop();
     WiFi.softAPdisconnect(true);
     WiFi.mode(WIFI_OFF);
     _portalActive = false;
@@ -508,21 +526,26 @@ void AiApp::registerWebRoutes() {
     _web.on("/api/ai/pending", HTTP_GET, [this]() { handleHttpPending(); });
     _web.on("/api/ai/answer", HTTP_POST, [this]() { handleHttpAnswer(); });
     _web.on("/api/ai/ask_phone", HTTP_POST, [this]() { handleHttpAskPhone(); });
-    _web.on("/generate_204", HTTP_ANY, [this]() { handleHttpCaptiveRedirect(); });
-    _web.on("/gen_204", HTTP_ANY, [this]() { handleHttpCaptiveRedirect(); });
-    _web.on("/hotspot-detect.html", HTTP_ANY, [this]() { handleHttpCaptiveRedirect(); });
-    _web.on("/library/test/success.html", HTTP_ANY, [this]() { handleHttpCaptiveRedirect(); });
-    _web.on("/connecttest.txt", HTTP_ANY, [this]() { handleHttpCaptiveRedirect(); });
-    _web.on("/ncsi.txt", HTTP_ANY, [this]() { handleHttpCaptiveRedirect(); });
-    _web.on("/fwlink", HTTP_ANY, [this]() { handleHttpCaptiveRedirect(); });
-    _web.onNotFound([this]() { handleHttpCaptiveRedirect(); });
+
+    // Intentionally FAIL OS connectivity checks (do NOT 302 to a "portal").
+    // Success/redirect makes Xiaomi treat SoftAP as the default WAN and drops LTE.
+    auto failProbe = [this]() { handleHttpNoInternetProbe(); };
+    _web.on("/generate_204", HTTP_ANY, failProbe);
+    _web.on("/gen_204", HTTP_ANY, failProbe);
+    _web.on("/hotspot-detect.html", HTTP_ANY, failProbe);
+    _web.on("/library/test/success.html", HTTP_ANY, failProbe);
+    _web.on("/connecttest.txt", HTTP_ANY, failProbe);
+    _web.on("/ncsi.txt", HTTP_ANY, failProbe);
+    _web.on("/fwlink", HTTP_ANY, failProbe);
+    _web.on("/success.txt", HTTP_ANY, failProbe);
+    _web.on("/canonical.html", HTTP_ANY, failProbe);
+    _web.onNotFound(failProbe);
 }
 
-void AiApp::handleHttpCaptiveRedirect() {
-    _web.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
-    _web.sendHeader("Pragma", "no-cache");
-    _web.sendHeader("Location", "http://192.168.4.1/?v=ai3", true);
-    _web.send(302, "text/plain", "");
+void AiApp::handleHttpNoInternetProbe() {
+    // 404 / empty — Android: "Connected, no internet" → keep mobile data for WAN.
+    _web.sendHeader("Cache-Control", "no-store");
+    _web.send(404, "text/plain", "");
 }
 
 void AiApp::handleHttpRoot() {
@@ -589,7 +612,7 @@ void AiApp::handleHttpAskPhone() {
 
 void AiApp::pumpSoftAp() {
     if (!_portalActive) return;
-    _dns.processNextRequest();
+    // No DNSServer — phone must use cellular DNS for LLM hosts.
     _web.handleClient();
 
     uint32_t now = millis();

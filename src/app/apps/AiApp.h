@@ -4,14 +4,13 @@
 #include "../../hw/HardwareManager.h"
 #include "../ThemeManager.h"
 
-#include <DNSServer.h>
 #include <WebServer.h>
 #include <stdint.h>
 #include <stddef.h>
 
-// Classroom AI: SoftAP primary (same CGB-WATCH / 192.168.4.1 as Notes photos).
-// Phone joins SoftAP → portal or APK answers over HTTP (phone holds internet).
-// BLE Nordic UART remains optional fallback.
+// Classroom AI: SoftAP Chrome only (same SSID as Notes: CGB-WATCH / 192.168.4.1).
+// No captive DNS hijack — Android must mark Wi‑Fi "no internet" and keep LTE for LLM.
+// BLE optional fallback.
 class AiApp {
 public:
     static constexpr size_t MAX_QUERY  = 160;
@@ -61,7 +60,8 @@ private:
     void handleHttpPending();
     void handleHttpAnswer();
     void handleHttpAskPhone();
-    void handleHttpCaptiveRedirect();
+    void handleHttpNoInternetProbe(); // fail captive checks → keep phone LTE
+    void softApPreferPhoneLte();
     void pumpSoftAp();
 
     void startBle();
@@ -109,7 +109,6 @@ private:
     bool     _portalActive = false;
     int      _lastClientCount = -1;
     uint32_t _lastStatusMs = 0;
-    DNSServer _dns;
     WebServer _web{80};
     char     _pendingQuery[MAX_QUERY] = {};
     bool     _pendingFresh = false;
