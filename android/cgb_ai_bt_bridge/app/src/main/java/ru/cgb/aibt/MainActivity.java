@@ -66,9 +66,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 
 /**
- * Companion: SoftAP HTTP primary (CGB-WATCH / 192.168.4.1) + optional BLE.
- * SoftAP: poll /api/ai/pending, POST /api/ai/answer. Phone keeps cellular for wiki/LLM.
- * BLE: watch notifies Q:&lt;text&gt;\n ; phone writes A:&lt;chunk&gt;\n or E:&lt;err&gt;\n
+ * Companion: BLE AI only (CGB-AI NUS). SoftAP CGB-WATCH is Notes photos on the watch —
+ * not used by this AI path. Watch notifies Q:&lt;text&gt;\n ; phone writes A:/E: lines.
  */
 public class MainActivity extends AppCompatActivity {
 
@@ -82,7 +81,9 @@ public class MainActivity extends AppCompatActivity {
     private static final String SOFTAP_BASE = "http://192.168.4.1";
     private static final String PREFS = "cgb_ai_bt";
     private static final String KEY_OPENAI = "openai_key";
+    private static final String KEY_LAST_ADDR = "last_ble_addr";
     private static final int REQ_PERMS = 42;
+    private static final long RECONNECT_DELAY_MS = 1800;
     /** Max UTF-8 bytes per BLE write (below default ATT). Never split mid-codepoint. */
     private static final int BLE_CHUNK_BYTES = 72;
     /** Max UTF-8 bytes of answer text per A: line (watch reassembles lines). */
@@ -121,6 +122,22 @@ public class MainActivity extends AppCompatActivity {
     private Network cellularNetwork;
     private ConnectivityManager.NetworkCallback softApCb;
     private ConnectivityManager.NetworkCallback cellCb;
+    /** false only after user taps Стоп — otherwise auto-rescan/reconnect. */
+    private boolean userWantsBleLink = true;
+    private String lastBleAddr = "";
+    private boolean reconnectScheduled;
+
+    private final Runnable reconnectRunnable = () -> {
+        reconnectScheduled = false;
+        if (!userWantsBleLink || connected || softApMode) return;
+        if (btAdapter == null || !btAdapter.isEnabled()) {
+            scheduleBleReconnect(4000);
+            return;
+        }
+        log("Авто‑переподключение…");
+        setStatus("Поиск CGB-AI…");
+        tryConnectKnownOrScan();
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -140,13 +157,20 @@ public class MainActivity extends AppCompatActivity {
 
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
         apiKeyEdit.setText(sp.getString(KEY_OPENAI, ""));
+        lastBleAddr = sp.getString(KEY_LAST_ADDR, "");
 
         BluetoothManager bm = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
         btAdapter = bm != null ? bm.getAdapter() : null;
 
-        btnSoftAp.setOnClickListener(v -> startSoftApMode());
+        // SoftAP is Notes photos only — hide from AI primary path.
+        if (btnSoftAp != null) btnSoftAp.setVisibility(android.view.View.GONE);
         btnConnect.setOnClickListener(v -> startConnectFlow());
-        btnDisconnect.setOnClickListener(v -> disconnectAll());
+        btnDisconnect.setOnClickListener(v -> {
+            userWantsBleLink = false;
+            ui.removeCallbacks(reconnectRunnable);
+            reconnectScheduled = false;
+            disconnectAll();
+        });
         btnAsk.setOnClickListener(v -> askFromPhoneUi());
         btnSaveKey.setOnClickListener(v -> {
             String k = apiKeyEdit.getText() != null ? apiKeyEdit.getText().toString().trim() : "";
@@ -156,8 +180,47 @@ public class MainActivity extends AppCompatActivity {
         });
 
         setStatus("Ожидание");
-        log("Ответы LLM: APK SoftAP = Wi‑Fi CGB-WATCH + мобильные данные. Страница SoftAP без интернета.");
+        log("BLE AI: откройте AI на часах. Переподключение автоматическое.");
         bindCellularForAi();
+        // Auto-start link if we already paired before (no Connect tap needed).
+        ui.postDelayed(() -> {
+            if (userWantsBleLink && !connected) startConnectFlow();
+        }, 600);
+    }
+
+    private void scheduleBleReconnect(long delayMs) {
+        if (!userWantsBleLink || softApMode) return;
+        if (reconnectScheduled) return;
+        reconnectScheduled = true;
+        ui.removeCallbacks(reconnectRunnable);
+        ui.postDelayed(reconnectRunnable, delayMs);
+    }
+
+    @SuppressLint("MissingPermission")
+    private void tryConnectKnownOrScan() {
+        if (!ensurePermissions()) return;
+        stopScan();
+        if (lastBleAddr != null && !lastBleAddr.isEmpty() && btAdapter != null) {
+            try {
+                BluetoothDevice dev = btAdapter.getRemoteDevice(lastBleAddr);
+                setStatus("Переподключение…");
+                log("Известный адрес " + lastBleAddr);
+                if (gatt != null) {
+                    try { gatt.close(); } catch (Exception ignored) {}
+                    gatt = null;
+                }
+                // autoConnect=true helps recover after watch reboot / leave AI
+                gatt = dev.connectGatt(this, true, gattCb, BluetoothDevice.TRANSPORT_LE);
+                // Also scan in parallel in case address stale
+                ui.postDelayed(() -> {
+                    if (userWantsBleLink && !connected) startScan();
+                }, 5000);
+                return;
+            } catch (Exception e) {
+                log("known connect: " + e.getMessage());
+            }
+        }
+        startScan();
     }
 
     private ConnectivityManager cm() {
@@ -505,14 +568,18 @@ public class MainActivity extends AppCompatActivity {
 
     private void startConnectFlow() {
         stopSoftApMode();
+        userWantsBleLink = true;
+        ui.removeCallbacks(reconnectRunnable);
+        reconnectScheduled = false;
         if (!ensurePermissions()) return;
         if (btAdapter == null || !btAdapter.isEnabled()) {
             toast("Включите Bluetooth");
             setStatus("Статус: BT выключен");
+            scheduleBleReconnect(5000);
             return;
         }
         disconnectBleOnly();
-        startScan();
+        tryConnectKnownOrScan();
     }
 
     private boolean ensurePermissions() {
@@ -571,7 +638,8 @@ public class MainActivity extends AppCompatActivity {
                 stopScan();
                 if (!connected) {
                     setStatus("Статус: часы не найдены");
-                    log("Таймаут. Откройте AI на часах (реклама CGB-AI).");
+                    log("Таймаут. Откройте AI на часах (CGB-AI).");
+                    if (userWantsBleLink) scheduleBleReconnect(RECONNECT_DELAY_MS);
                 }
             }
         }, 15000);
@@ -600,8 +668,14 @@ public class MainActivity extends AppCompatActivity {
             }
             if (!match) return;
             stopScan();
-            log("Найдено: " + (name != null ? name : "?") + " " + dev.getAddress());
+            lastBleAddr = dev.getAddress();
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_LAST_ADDR, lastBleAddr).apply();
+            log("Найдено: " + (name != null ? name : "?") + " " + lastBleAddr);
             setStatus("Статус: подключение…");
+            if (gatt != null) {
+                try { gatt.close(); } catch (Exception ignored) {}
+                gatt = null;
+            }
             gatt = dev.connectGatt(MainActivity.this, false, gattCb, BluetoothDevice.TRANSPORT_LE);
         }
 
@@ -609,6 +683,7 @@ public class MainActivity extends AppCompatActivity {
         public void onScanFailed(int errorCode) {
             scanning = false;
             setStatus("Статус: ошибка скана " + errorCode);
+            if (userWantsBleLink) scheduleBleReconnect(RECONNECT_DELAY_MS);
         }
     };
 
@@ -619,8 +694,14 @@ public class MainActivity extends AppCompatActivity {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 connected = true;
                 notifyReady = false;
+                reconnectScheduled = false;
+                ui.removeCallbacks(reconnectRunnable);
+                if (g != null && g.getDevice() != null) {
+                    lastBleAddr = g.getDevice().getAddress();
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                            .putString(KEY_LAST_ADDR, lastBleAddr).apply();
+                }
                 ui.post(() -> setStatus("GATT…"));
-                // Prefer PHY/connection settle then discover
                 ui.postDelayed(() -> {
                     if (gatt == g) g.discoverServices();
                 }, 200);
@@ -629,8 +710,11 @@ public class MainActivity extends AppCompatActivity {
                 notifyReady = false;
                 rxChar = null;
                 txChar = null;
-                ui.post(() -> setStatus("Отключено"));
-                log("Отключено");
+                ui.post(() -> setStatus(userWantsBleLink ? "Переподключение…" : "Отключено"));
+                log("Отключено" + (userWantsBleLink ? " → авто" : ""));
+                if (userWantsBleLink && !softApMode) {
+                    scheduleBleReconnect(RECONNECT_DELAY_MS);
+                }
             }
         }
 
@@ -815,18 +899,12 @@ public class MainActivity extends AppCompatActivity {
 
     private String askAi(String query) throws Exception {
         String q = normalizeQuery(query);
-        if (softApMode) {
-            // SoftAP Wi‑Fi has no upstream: every HTTPS call must use cellular.
-            if (!ensureCellular(10000)) {
-                throw new Exception("нет LTE/мобильных данных — включите и повторите");
-            }
-            ui.post(() -> log("AI via cellular Network"));
-        }
+        String topic = stripRuQuestionNoise(q);
 
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
         String key = sp.getString(KEY_OPENAI, "");
 
-        // 0) Local math (no network)
+        // 0) Local math (no network) — works for short classroom calc
         try {
             String math = tryLocalMath(q);
             if (!TextUtils.isEmpty(math)) {
@@ -837,7 +915,7 @@ public class MainActivity extends AppCompatActivity {
             ui.post(() -> log("math: " + e.getMessage()));
         }
 
-        // 1) Neural net first (OpenAI key or free pollinations) — primary classroom path
+        // 1) Neural net first — primary path for short / typo RU asks
         if (key != null && key.startsWith("sk-")) {
             try {
                 String oai = askOpenAi(q, key);
@@ -859,9 +937,10 @@ public class MainActivity extends AppCompatActivity {
             ui.post(() -> log("LLM: " + e.getMessage()));
         }
 
-        // 2) Wikipedia / DDG fallbacks (also via cellular in SoftAP mode)
+        // 2) Wikipedia / DDG fallbacks (fuzzy titles for short typos)
+        String wikiQ = topic.isEmpty() ? q : topic;
         try {
-            String wiki = askWikipediaFuzzy("ru", q, 700);
+            String wiki = askWikipediaFuzzy("ru", wikiQ, 700);
             if (!TextUtils.isEmpty(wiki) && !looksLikeBiography(wiki)) {
                 ui.post(() -> log("wiki fuzzy"));
                 return wiki;
@@ -869,9 +948,9 @@ public class MainActivity extends AppCompatActivity {
         } catch (Exception e) {
             ui.post(() -> log("WikiF: " + e.getMessage()));
         }
-        if (looksLikeFormulaOrTheorem(q)) {
+        if (looksLikeFormulaOrTheorem(q) || looksLikeFormulaOrTheorem(wikiQ)) {
             try {
-                String fact = askWikipediaFormula(q);
+                String fact = askWikipediaFormula(wikiQ.isEmpty() ? q : wikiQ);
                 if (!TextUtils.isEmpty(fact)) {
                     ui.post(() -> log("wiki formula"));
                     return fact;
@@ -889,9 +968,9 @@ public class MainActivity extends AppCompatActivity {
         } catch (Exception e) {
             ui.post(() -> log("DDG: " + e.getMessage()));
         }
-        if (q.length() < 48) {
+        if (wikiQ.length() < 48) {
             try {
-                String wiki2 = askWikipediaFuzzy("ru", "что такое " + q, 700);
+                String wiki2 = askWikipediaFuzzy("ru", "что такое " + wikiQ, 700);
                 if (!TextUtils.isEmpty(wiki2) && !looksLikeBiography(wiki2)) return wiki2;
             } catch (Exception e) {
                 ui.post(() -> log("Wiki2: " + e.getMessage()));
@@ -905,14 +984,34 @@ public class MainActivity extends AppCompatActivity {
     private static String normalizeQuery(String query) {
         if (query == null) return "";
         String s = query.trim().replace('\u00A0', ' ');
+        s = s.replace('ё', 'е').replace('Ё', 'Е');
+        s = s.replaceAll("[\\?\\!\\.,:;]+$", "");
         s = s.replaceAll("\\s+", " ");
-        return s;
+        return s.trim();
+    }
+
+    /** Drop common RU question wrappers so short topics match wiki titles. */
+    private static String stripRuQuestionNoise(String q) {
+        if (q == null) return "";
+        String s = q.toLowerCase(new Locale("ru"));
+        String[] prefixes = {
+                "что такое ", "что это ", "кто такой ", "кто такая ",
+                "объясни ", "расскажи ", "скажи ", "помоги ",
+                "как работает ", "как решить ", "что значит ", "определение "
+        };
+        for (String p : prefixes) {
+            if (s.startsWith(p) && s.length() > p.length() + 2) {
+                return q.substring(p.length()).trim();
+            }
+        }
+        return q;
     }
 
     private static int titleScore(String query, String title) {
         if (query == null || title == null) return 0;
-        String a = query.toLowerCase(Locale.ROOT).trim();
-        String b = title.toLowerCase(Locale.ROOT).trim();
+        Locale ru = new Locale("ru");
+        String a = query.toLowerCase(ru).trim();
+        String b = title.toLowerCase(ru).trim();
         if (a.isEmpty() || b.isEmpty()) return 0;
         if (b.equals(a)) return 100;
         if (b.contains(a) || a.contains(b)) return 80;
@@ -920,7 +1019,15 @@ public class MainActivity extends AppCompatActivity {
         for (String w : a.split(" ")) {
             if (w.length() > 2 && b.contains(w)) hit++;
         }
-        // crude edit distance bonus for short single-token typos
+        // Edit-distance bonus for short / typo classroom tokens (incl. multiword first token)
+        String aTok = a.contains(" ") ? a.split(" ")[0] : a;
+        String bTok = b.contains(" ") ? b.split(" ")[0] : b;
+        if (aTok.length() >= 4 && bTok.length() >= 4) {
+            int d = levenshtein(aTok, bTok);
+            if (d <= 1) return Math.max(hit * 18, 85);
+            if (d <= 2) return Math.max(hit * 18, 70);
+            if (d <= 3 && aTok.length() >= 6) return Math.max(hit * 18, 45);
+        }
         if (!a.contains(" ") && !b.contains(" ") && a.length() >= 4 && b.length() >= 4) {
             int d = levenshtein(a, b);
             if (d <= 2) return 75 - d * 10;
@@ -1102,9 +1209,11 @@ public class MainActivity extends AppCompatActivity {
         return Double.parseDouble(mathSrc.substring(start, mathPos));
     }
 
-    /** Free text LLM via pollinations.ai (no API key). Uses cellular in SoftAP mode. */
+    /** Free text LLM via pollinations.ai (no API key). BLE AI path. */
     private String askPollinations(String query) throws Exception {
-        String prompt = "Кратко по-русски 2-5 предложений для школы. Опечатки ок. Без markdown. Тема: " + query;
+        String prompt = "Ты школьный помощник. Ответь кратко по-русски (2–5 предложений). "
+                + "Исправь опечатки в вопросе сам, не комментируй их. Без markdown и списков. Вопрос: "
+                + query;
         // Prefer OpenAI-compatible POST (more reliable than huge GET URLs with Cyrillic)
         try {
             String post = askPollinationsPost(prompt);
@@ -1117,7 +1226,7 @@ public class MainActivity extends AppCompatActivity {
         HttpURLConnection c = openAiHttp(u);
         c.setConnectTimeout(12000);
         c.setReadTimeout(40000);
-        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.5.1 (Android; SoftAP+LTE)");
+        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.6.0 (Android; BLE)");
         c.setRequestProperty("Accept", "text/plain");
         int code = c.getResponseCode();
         InputStream is = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
@@ -1136,7 +1245,7 @@ public class MainActivity extends AppCompatActivity {
         c.setDoOutput(true);
         c.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
         c.setRequestProperty("Accept", "application/json, text/plain");
-        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.5.1");
+        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.6.0");
         JSONObject req = new JSONObject();
         req.put("model", "openai");
         JSONArray messages = new JSONArray();
@@ -1327,7 +1436,7 @@ public class MainActivity extends AppCompatActivity {
         c.setConnectTimeout(12000);
         c.setReadTimeout(18000);
         c.setInstanceFollowRedirects(true);
-        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.5 (Android; SoftAP+BLE)");
+        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.6.0 (Android; BLE)");
         c.setRequestProperty("Accept", "application/json");
         c.setRequestProperty("Accept-Language", "ru,en;q=0.8");
         int code = c.getResponseCode();

@@ -4,80 +4,64 @@
 #include "../../hw/HardwareManager.h"
 #include "../ThemeManager.h"
 
-#include <WebServer.h>
-#include <WiFiUdp.h>
 #include <stdint.h>
 #include <stddef.h>
 
-// Classroom AI: SoftAP Chrome (CGB-WATCH / 192.168.4.1).
-// Selective captive DNS only (connectivitycheck* → SoftAP). Never wildcard * for WAN/LLM.
-// Captive sheet opens portal; Chrome fetch uses LTE for the model.
+// Thin-client AI over Bluetooth LE (phone holds internet).
+// Watch advertises Nordic UART–style GATT; companion app calls AI HTTP.
+// UI never blocks on network; BLE I/O is non-blocking.
 class AiApp {
 public:
     static constexpr size_t MAX_QUERY  = 160;
     static constexpr size_t MAX_ANSWER = 1800;
 
-    static constexpr const char *AP_SSID = "CGB-WATCH";
+    // Nordic UART Service (NUS) UUIDs — phone discovers CGB-AI
     static constexpr const char *BLE_ADV_NAME = "CGB-AI";
     static constexpr const char *NUS_SERVICE_UUID = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E";
-    static constexpr const char *NUS_RX_UUID     = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E";
-    static constexpr const char *NUS_TX_UUID     = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E";
+    static constexpr const char *NUS_RX_UUID     = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"; // phone → watch (write)
+    static constexpr const char *NUS_TX_UUID     = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"; // watch → phone (notify)
 
     void onEnter(HardwareManager &hw);
-    void onExit(); // stops SoftAP; BLE soft-stop (radio free for Chat/Notes)
-    void stopAllRadios(); // hard radio teardown before Chat / ESP-NOW
-    bool update(); // true if UI should redraw; safe off-screen for SoftAP pump
+    void onExit(); // leaves UI only — BLE session stays up while screen ON
+    void stopAllRadios(); // soft-stop BLE before Chat / Notes SoftAP / ESP-NOW
+    bool update(); // true if UI should redraw; safe to call off-screen
     bool handleTouch(const TouchEvent &ev); // true = leave to APPS_GRID
     void render(Canvas &c, const ColorTheme &theme);
 
+    // Display sleep power policy: stop advertising; soft-stop if no GATT peer;
+    // keep an active phone link briefly, then soft-stop after idle timeout.
     void onDisplaySleep();
     void onDisplayWake();
 
+    // SoftAP is Notes-only; AI is BLE. Stubs keep WatchUI call sites compiling.
     bool wantsOpenWifi() const { return false; }
     void clearOpenWifi() {}
+    bool softApActive() const { return false; }
+    bool blocksAutoSleep() const { return false; }
     bool isBusy() const { return _awaitingAnswer; }
-    bool softApActive() const { return _portalActive; }
     bool bleRunning() const { return _bleReady; }
     bool bleConnected() const { return _bleConnected; }
-    bool allowAdvertise() const { return _bleReady && !_displayAsleep && !_portalActive; }
-    bool blocksAutoSleep() const { return _portalActive; }
+    bool allowAdvertise() const { return _bleReady && !_displayAsleep; }
 
-    void runSelfTest();
+    void runSelfTest(); // offline only — never blocks
 
+    // Called from NimBLE callbacks (keep tiny / non-blocking)
     void onBleConnect(bool connected);
     void onBleRx(const uint8_t *data, size_t len);
 
 private:
     enum class View : uint8_t { MAIN = 0, KEYBOARD };
     enum class KbPage : uint8_t { RU = 0, LOWER, UPPER, SYM };
-    enum class Transport : uint8_t { SOFTAP = 0, BLE };
 
-    void refreshStatus();
-    bool startSoftAp();
-    void stopSoftAp();
-    void registerWebRoutes();
-    void handleHttpRoot();
-    void handleHttpStatus();
-    void handleHttpPending();
-    void handleHttpAnswer();
-    void handleHttpAskPhone();
-    void handleHttpCaptiveSheet(); // 200 HTML → Xiaomi login sheet (not 204)
-    void softApSetupDnsForCaptiveOnly();
-    bool startSelectiveDns();
-    void stopSelectiveDns();
-    void pumpSelectiveDns();
-    static bool dnsNameIsCaptive(const char *nameLower);
-    void pumpSoftAp();
-
+    void refreshBtStatus();
     void startBle();
-    void stopBle();
-    void userToggleBle();
-    void startAsk(const char *query);
+    void stopBle();          // soft stop peers + adv (stack kept)
+    void userDisconnect();   // OFF button: drop link, then re-advertise
+    void startAskBle(const char *query);
     void cancelAsk();
     void pollIncoming();
     void handlePhoneLine(const char *line);
     bool notifyTx(const char *utf8Line);
-    void applyAnswer(const char *payload, const char *source);
     void appendAnswerUtf8(const char *payload);
 
     static void utf8Append(char *buf, size_t &len, size_t cap, const char *utf8Str);
@@ -86,7 +70,6 @@ private:
     static void utf8Del(char *buf, size_t &len);
     static void truncUtf8(char *dst, size_t dstCap, const char *src, int maxCp);
     static const char *stripBom(const char *s);
-    static void jsonEscapeAppend(String &out, const char *s);
 
     void renderMain(Canvas &c, const ColorTheme &theme);
     void renderKeyboard(Canvas &c, const ColorTheme &theme);
@@ -95,7 +78,6 @@ private:
 
     View     _view = View::MAIN;
     KbPage   _kbPage = KbPage::RU;
-    Transport _transport = Transport::SOFTAP;
     bool     _dirty = true;
     int      _scrollY = 0;
     int      _answerLines = 0;
@@ -107,21 +89,9 @@ private:
     size_t   _draftLen = 0;
     char     _answer[MAX_ANSWER] = {};
     size_t   _answerLen = 0;
-    char     _status[48] = "WIFI OFF";
+    char     _status[40] = "BT WAIT";
     char     _source[24] = {};
 
-    // SoftAP portal + selective captive DNS (UDP/53)
-    bool     _portalActive = false;
-    int      _lastClientCount = -1;
-    uint32_t _lastStatusMs = 0;
-    WebServer _web{80};
-    WiFiUDP  _dnsUdp;
-    bool     _dnsActive = false;
-    char     _pendingQuery[MAX_QUERY] = {};
-    bool     _pendingFresh = false;
-    uint32_t _pendingId = 0;
-
-    // BLE optional fallback
     bool     _bleReady = false;
     bool     _bleConnected = false;
     bool     _awaitingAnswer = false;
@@ -129,12 +99,14 @@ private:
     uint32_t _askStartedMs = 0;
     volatile bool _displayAsleep = false;
     uint32_t _sleepPeerSinceMs = 0;
-    static constexpr uint32_t kSleepPeerTimeoutMs = 5UL * 60UL * 1000UL;
+    static constexpr uint32_t kSleepPeerTimeoutMs = 5UL * 60UL * 1000UL; // keep link ≤5 min while asleep
 
+    // RX line assembly (phone may fragment writes across BLE packets)
     static constexpr size_t RX_ACC_CAP = 1536;
     char     _rxAcc[RX_ACC_CAP] = {};
     size_t   _rxAccLen = 0;
 
+    // Cross-callback flags (NimBLE callbacks → UI thread)
     volatile bool _evtConnect = false;
     volatile bool _evtDisconnect = false;
     volatile bool _evtRx = false;

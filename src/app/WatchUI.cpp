@@ -225,8 +225,8 @@ void WatchUI::update() {
                 _dirty = true;
             }
         }
-        // SoftAP DNS/HTTP must be pumped while AI portal is up; BLE only if fallback.
-        if (_screen == Screen::APP_AI || _aiApp.softApActive() || _aiApp.bleRunning()) {
+        // Pump BLE while awake even off AI UI (persist link across calc ↔ AI).
+        if (_aiApp.bleRunning()) {
             if (_aiApp.update() && _screen == Screen::APP_AI) {
                 _dirty = true;
             }
@@ -281,7 +281,6 @@ void WatchUI::update() {
     if (!_hw.isScreenAsleep()) {
         uint16_t timeoutSec = _themes.sleepTimeoutSec();
         bool keepAwake = (_screen == Screen::APP_NOTES && _notesApp.isPortalRunning()) ||
-                         (_screen == Screen::APP_AI && _aiApp.blocksAutoSleep()) ||
                          (_screen == Screen::APP_ESP && _espApp.isTorchActive());
         if (timeoutSec > 0 && !keepAwake && !hadTouchEvent && !_hw.isTouching() && !_dirty) {
             const uint32_t checkNow = millis();
@@ -373,7 +372,7 @@ void WatchUI::handleTouch(const TouchEvent &ev) {
             else _dirty = true;
             break;
         case Screen::APP_AI:
-            // AI SoftAP (CGB-WATCH) primary; BLE optional fallback.
+            // AI BLE phone bridge. SoftAP CGB-WATCH is Notes photos only.
             if (_aiApp.handleTouch(ev)) {
                 switchScreen(Screen::APPS_GRID);
             } else {
