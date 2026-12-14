@@ -83,8 +83,9 @@ class AiBleRxCallbacks : public NimBLECharacteristicCallbacks {
 static AiBleServerCallbacks g_serverCb;
 static AiBleRxCallbacks g_rxCb;
 
-// SoftAP status page only. Cloud LLM needs internet — Xiaomi SoftAP has none.
-// Real answers: CGB AI APK SoftAP mode (mobile data → model, Wi‑Fi → watch POST).
+// SoftAP Chrome portal = ONLY classroom AI path (same Wi‑Fi as photo notes).
+// SoftAP has no upstream; Xiaomi usually keeps LTE for non-local HTTPS when
+// mobile data stays on — browser fetch → pollinations, then POST answer to watch.
 static const char kAiPortalHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -94,46 +95,164 @@ static const char kAiPortalHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 <title>CGB AI</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
-body{background:#000;color:#fff;font-family:ui-monospace,Menlo,Consolas,monospace;padding:16px 14px 36px;max-width:520px;margin:0 auto}
-.hdr{text-align:center;padding:8px 0 16px;border-bottom:1px solid #333;margin-bottom:16px}
+body{background:#000;color:#fff;font-family:ui-monospace,Menlo,Consolas,monospace;padding:16px 14px 40px;max-width:520px;margin:0 auto}
+.hdr{text-align:center;padding:8px 0 14px;border-bottom:1px solid #333;margin-bottom:14px}
 .logo{font-size:28px;letter-spacing:.2em;font-weight:700}
 .sub{font-size:11px;color:#999;letter-spacing:.14em;margin-top:8px;text-transform:uppercase}
-.hint{font-size:13px;color:#ccc;line-height:1.5;border:1px solid #555;padding:12px;margin-bottom:16px}
+.hint{font-size:12px;color:#bbb;line-height:1.45;border:1px solid #444;padding:10px 12px;margin-bottom:14px}
+.hint a{color:#fff}
+.tip{display:none;font-size:12px;line-height:1.45;border:1px solid #a66;color:#fcc;padding:10px 12px;margin-bottom:14px}
+.tip.on{display:block}
 .card{border:1px solid #fff;padding:14px;margin-bottom:14px}
 h2{font-size:12px;letter-spacing:.14em;margin-bottom:10px;text-transform:uppercase;border-bottom:1px solid #2a2a2a;padding-bottom:6px}
-.stat{font-size:12px;color:#aaa;margin-bottom:12px}
-.pend{font-size:14px;line-height:1.45;min-height:48px;white-space:pre-wrap}
-.ok{color:#8f8}.bad{color:#c99}
+label{display:block;font-size:11px;color:#888;margin:0 0 6px;letter-spacing:.1em;text-transform:uppercase}
+textarea{width:100%;background:#000;color:#fff;border:1px solid #666;padding:12px;font:inherit;font-size:17px;min-height:96px;resize:vertical;outline:none}
+textarea:focus{border-color:#fff}
+.btn{display:block;width:100%;margin-top:12px;background:#fff;color:#000;border:0;padding:14px;font:inherit;font-size:13px;font-weight:700;letter-spacing:.12em;text-transform:uppercase}
+.btn:disabled{opacity:.4}
+.ans{margin-top:12px;font-size:14px;line-height:1.45;white-space:pre-wrap;min-height:36px;color:#eee}
+.msg{margin-top:8px;font-size:12px;color:#9a9a9a;min-height:16px}
+.stat{font-size:11px;color:#888;margin-bottom:12px}
+.pend{font-size:13px;line-height:1.4;color:#ccc;min-height:20px}
 </style>
 </head>
 <body>
-<div class="hdr"><div class="logo">CGB AI</div><div class="sub">CGB-WATCH · SoftAP</div></div>
-<div class="hint">Эта страница на Wi‑Fi часов <b>без интернета</b> (Xiaomi). Ответы нейросети делает приложение <b>CGB AI</b>: Wi‑Fi SoftAP + мобильные данные. Откройте AI на часах → APK → «Wi‑Fi SoftAP».</div>
+<div class="hdr"><div class="logo">CGB AI</div><div class="sub">SoftAP · Chrome</div></div>
+<div class="hint">Wi‑Fi <b>CGB-WATCH</b> · откройте в <b>Chrome</b>: <a href="http://192.168.4.1/">192.168.4.1</a>. Оставьте <b>мобильные данные</b> включёнными (SoftAP без интернета — ответ идёт через LTE).</div>
+<div class="tip" id="tip">Нет сети до модели. Xiaomi: мобильные данные ON · «умный выбор сети» / не запрещать интернет при Wi‑Fi без сети · откройте эту страницу в Chrome.</div>
 <div class="stat" id="st">…</div>
 <div class="card">
-  <h2>Очередь с часов</h2>
-  <div class="pend" id="pend">Нет вопроса</div>
+  <h2>Вопрос</h2>
+  <label for="q">Текст</label>
+  <textarea id="q" autocomplete="off"></textarea>
+  <button class="btn" id="ask" type="button">СПРОСИТЬ</button>
+  <div class="msg" id="m"></div>
+  <div class="ans" id="a"></div>
+</div>
+<div class="card">
+  <h2>С часов</h2>
+  <div class="pend" id="pend">—</div>
 </div>
 <script>
 const $=id=>document.getElementById(id);
+const TIP='Нет сети до модели. Xiaomi: мобильные данные ON · «умный выбор сети» / не запрещать интернет при Wi‑Fi без сети · Chrome.';
+let busy=false, lastQid=-1;
+
+function setMsg(t){$('m').textContent=t||'';}
+function setAns(t){$('a').textContent=t||'';}
+function showTip(on){$('tip').className=on?'tip on':'tip'; $('tip').textContent=TIP;}
+function esc(s){return encodeURIComponent(s||'');}
+
+function localMath(q){
+  let s=(q||'').toLowerCase().replace(/[×÷−]/g,m=>({'×':'*','÷':'/','−':'-'}[m]));
+  s=s.replace(/сколько будет|чему равно|посчитай|вычисли/g,' ').replace(/[=?!]/g,' ').replace(/\s+/g,'');
+  if(!/^[0-9.+\-*/()]+$/.test(s)||!/[0-9]/.test(s)||!/[+\-*/]/.test(s)) return null;
+  try{const v=Function('"use strict";return('+s+')')();
+    if(typeof v!=='number'||!isFinite(v)) return null;
+    return q.trim()+' = '+(Math.abs(v-Math.round(v))<1e-9?String(Math.round(v)):String(v));
+  }catch(e){return null;}
+}
+
+async function llmGet(prompt){
+  const u='https://text.pollinations.ai/'+esc(prompt)+'?model=openai';
+  const r=await fetch(u,{method:'GET',mode:'cors',cache:'no-store',
+    headers:{'Accept':'text/plain'}});
+  if(!r.ok) throw new Error('LLM '+r.status);
+  let t=(await r.text()||'').trim();
+  if(t.length<2) throw new Error('empty LLM');
+  if(t.length>900) t=t.slice(0,900);
+  return t.replace(/\\\(|\\\)|\\\[|\\\]/g,'').replace(/\\times/g,'*').replace(/\\cdot/g,'*');
+}
+
+async function llmPost(prompt){
+  const r=await fetch('https://text.pollinations.ai/openai',{
+    method:'POST',mode:'cors',cache:'no-store',
+    headers:{'Content-Type':'application/json','Accept':'application/json'},
+    body:JSON.stringify({model:'openai',messages:[{role:'user',content:prompt}]})
+  });
+  if(!r.ok) throw new Error('LLM POST '+r.status);
+  const j=await r.json();
+  const t=(((j.choices||[])[0]||{}).message||{}).content;
+  if(!t||!String(t).trim()) throw new Error('empty LLM');
+  let s=String(t).trim();
+  if(s.length>900) s=s.slice(0,900);
+  return s;
+}
+
+async function wiki(q){
+  const o=await fetch('https://ru.wikipedia.org/w/api.php?action=opensearch&search='+esc(q)+'&limit=5&namespace=0&format=json&origin=*',{mode:'cors'});
+  if(!o.ok) throw new Error('wiki');
+  const titles=(await o.json())[1]||[];
+  for(const title of titles){
+    const e=await fetch('https://ru.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&exchars=700&titles='+esc(title)+'&format=json&origin=*&redirects=1',{mode:'cors'});
+    if(!e.ok) continue;
+    const pages=((await e.json()).query||{}).pages||{};
+    const p=pages[Object.keys(pages)[0]];
+    if(p&&p.extract&&p.extract.length>20) return (p.title||title)+': '+p.extract.trim();
+  }
+  throw new Error('wiki empty');
+}
+
+async function answerQuery(q){
+  q=(q||'').trim(); if(!q) throw new Error('empty');
+  const math=localMath(q); if(math) return math;
+  const prompt='Кратко по-русски 2-5 предложений для школы. Опечатки ок. Без markdown. Тема: '+q;
+  try{return await llmPost(prompt);}catch(e1){}
+  try{return await llmGet(prompt);}catch(e2){}
+  try{return await wiki(q);}catch(e3){}
+  if(q.length<48){ try{return await wiki('что такое '+q);}catch(e4){} }
+  throw new Error('net');
+}
+
+async function postWatch(ans){
+  await fetch('/api/ai/answer',{
+    method:'POST',
+    headers:{'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8'},
+    body:'answer='+esc(ans)
+  });
+}
+
+async function runAsk(q,fromWatch){
+  if(busy) return;
+  busy=true; showTip(false);
+  $('ask').disabled=true;
+  setMsg('Генерация…'); setAns('');
+  try{
+    const ans=await answerQuery(q);
+    setAns(ans);
+    setMsg(fromWatch?'OK · на часы':'OK');
+    try{await postWatch(ans);}catch(e){ setMsg('Ответ есть, часы не приняли'); }
+  }catch(e){
+    setMsg('Нет ответа');
+    setAns('');
+    showTip(true);
+  }
+  $('ask').disabled=false; busy=false;
+}
+
+$('ask').onclick=()=>{
+  const q=$('q').value.trim();
+  if(!q){setMsg('Введите вопрос');return;}
+  runAsk(q,false);
+};
+
 async function refresh(){
   try{
     const r=await fetch('/api/ai/status'); const j=await r.json();
-    $('st').textContent='CGB-WATCH · clients '+j.clients+(j.pending?' · pending':'');
-    $('st').className='stat '+(j.clients>0?'ok':'');
+    $('st').textContent='CGB-WATCH · '+j.clients+' · '+(j.pending?'очередь':'готово');
     if(j.pending&&j.query){
       $('pend').textContent=j.query;
-      $('pend').className='pend ok';
+      if(!busy && j.qid!==lastQid){
+        lastQid=j.qid;
+        $('q').value=j.query;
+        runAsk(j.query,true);
+      }
     }else{
-      $('pend').textContent='Нет вопроса — отправьте с часов или спросите в APK';
-      $('pend').className='pend';
+      $('pend').textContent='нет';
     }
-  }catch(e){
-    $('st').textContent='нет связи с часами';
-    $('st').className='stat bad';
-  }
+  }catch(e){$('st').textContent='нет связи с часами';}
 }
-refresh(); setInterval(refresh,1500);
+refresh(); setInterval(refresh,1600);
 </script>
 </body></html>
 )rawliteral";
@@ -402,7 +521,7 @@ void AiApp::registerWebRoutes() {
 void AiApp::handleHttpCaptiveRedirect() {
     _web.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
     _web.sendHeader("Pragma", "no-cache");
-    _web.sendHeader("Location", "http://192.168.4.1/?v=ai2", true);
+    _web.sendHeader("Location", "http://192.168.4.1/?v=ai3", true);
     _web.send(302, "text/plain", "");
 }
 
@@ -697,7 +816,7 @@ void AiApp::startAsk(const char *query) {
         _pendingQuery[sizeof(_pendingQuery) - 1] = '\0';
         _pendingFresh = true;
         ++_pendingId;
-        snprintf(_status, sizeof(_status), "WAIT APK...");
+        snprintf(_status, sizeof(_status), "WAIT CHROME");
         Serial.printf("[AI] SoftAP pending Q id=%u len=%u\n",
                       static_cast<unsigned>(_pendingId),
                       static_cast<unsigned>(strlen(query)));
@@ -718,7 +837,7 @@ void AiApp::startAsk(const char *query) {
     }
 
     _awaitingAnswer = false;
-    snprintf(_status, sizeof(_status), "JOIN CGB-WATCH");
+    snprintf(_status, sizeof(_status), "OPEN WIFI AI");
     _dirty = true;
 }
 
@@ -812,7 +931,7 @@ void AiApp::pollIncoming() {
     if (_awaitingAnswer && (millis() - _askStartedMs) > 90000) {
         _awaitingAnswer = false;
         snprintf(_answer, sizeof(_answer),
-                 "Timeout. APK: Wi-Fi SoftAP + mobile data ON, then retry SEND.");
+                 "Timeout. Chrome 192.168.4.1 + mobile data ON, then SEND again.");
         _answerLen = strlen(_answer);
         strncpy(_source, "TIMEOUT", sizeof(_source) - 1);
         refreshStatus();
@@ -1031,7 +1150,7 @@ void AiApp::renderMain(Canvas &c, const ColorTheme &theme) {
         c.drawText(28, 86, qline, 2, pri, 1);
         c.drawText(28, 112, "TAP TO EDIT", 1, dim, 1);
     } else {
-        c.drawText(28, 96, "TAP / PHONE 192.168.4.1", 2, dim, 1);
+        c.drawText(28, 96, "TAP OR CHROME ASK", 2, dim, 1);
     }
 
     c.fillChamferRect(14, 150, 186, 52, 7, _awaitingAnswer ? dark : pri);
@@ -1055,9 +1174,9 @@ void AiApp::renderMain(Canvas &c, const ColorTheme &theme) {
         snprintf(src, sizeof(src), "SRC %s", _source);
         c.drawText(18, sourceY, src, 1, dim, 1);
     } else if (_portalActive) {
-        c.drawText(18, sourceY, "JOIN CGB-WATCH = AI", 1, dim, 1);
+        c.drawText(18, sourceY, "CHROME 192.168.4.1", 1, dim, 1);
     } else {
-        c.drawText(18, sourceY, "PHONE = INTERNET", 1, dim, 1);
+        c.drawText(18, sourceY, "SOFTAP OFF", 1, dim, 1);
     }
 
     c.fillChamferRect(14, answerY, 382, answerH, 8, dark);
@@ -1093,7 +1212,7 @@ void AiApp::renderMain(Canvas &c, const ColorTheme &theme) {
     if (_scrollY < 0) _scrollY = 0;
     if (lineCount == 0) {
         c.drawTextCentered(205, answerY + answerH / 2 - 8,
-                           _awaitingAnswer ? "WAITING PHONE..." : "ANSWER APPEARS HERE",
+                           _awaitingAnswer ? "WAITING CHROME..." : "ANSWER APPEARS HERE",
                            2, dim, 1);
     } else {
         for (int row = 0; row < vis; ++row) {
