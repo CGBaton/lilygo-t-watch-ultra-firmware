@@ -1315,7 +1315,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * Watch Q → Chrome «Режим ИИ» (google.com/search?udm=50) → scrape/clipboard → BLE A:.
+     * Watch Q → Chrome «Режим ИИ» → Accessibility tree → BLE A: (no clipboard).
      * SoftAP is not used. Gemini API is not used.
      */
     private String askAi(String query) throws Exception {
@@ -1336,39 +1336,39 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * Opens Google AI Mode in Chrome and waits for AccessibilityService and/or clipboard.
+     * Opens Google AI Mode in Chrome; AccessibilityService reads answer from UI tree
+     * and delivers it — no clipboard required.
      */
     private String askChromeAiMode(String query) throws Exception {
         ui.post(() -> {
             refreshA11yStatus();
-            setStatus("жду ответ Chrome");
-            answerText.setText("…жду ответ Chrome…");
+            setStatus("читаю экран Chrome");
+            answerText.setText("…читаю ответ на экране…");
             log("Открываю Режим ИИ: " + truncate(query, 80));
             if (!isOurA11yEnabled()) {
-                log("ВНИМАНИЕ: спец. возможности выкл — включите CGB AI или скопируйте ответ в Chrome");
-                setStatus("жду ответ Chrome · доступ ВЫКЛ — копируйте ответ");
+                log("ВНИМАНИЕ: служба CGB AI выкл — авто-отправка невозможна");
+                setStatus("ошибка: включите CGB AI в спец. возможностях");
             }
         });
+
+        if (!isOurA11yEnabled()) {
+            throw new Exception("включите службу CGB AI в спец. возможностях");
+        }
 
         sChromeAnswer = null;
         sChromeSource = null;
         sChromeDelivered = false;
         sChromeLatch = new CountDownLatch(1);
-        clipWaitQuery = query;
-        lastSeenClip = "";
-        startClipListen();
         ChromeAiAccessibilityService.beginCapture(query);
         ui.post(() -> {
             try {
                 ClipBridgeService.start(MainActivity.this);
-                log("уведомление: «Отправить ответ на часы»");
             } catch (Exception e) {
                 log("notif: " + e.getMessage());
             }
             openChromeAiModeUrl(query);
         });
 
-        // Mid-wait progress + late clipboard/a11y best-candidate rescue.
         long deadline = System.currentTimeMillis() + CHROME_AI_WAIT_MS;
         boolean ok = false;
         while (System.currentTimeMillis() < deadline) {
@@ -1376,23 +1376,20 @@ public class MainActivity extends AppCompatActivity {
             ok = sChromeLatch.await(Math.min(2500, Math.max(200, left)), TimeUnit.MILLISECONDS);
             if (ok || sChromeDelivered) break;
             String best = ChromeAiAccessibilityService.getBestCandidate();
-            if (!TextUtils.isEmpty(best) && best.length() >= 36) {
+            if (!TextUtils.isEmpty(best) && best.length() >= 40) {
                 final String snap = best;
-                ui.post(() -> setStatus("жду ответ Chrome · на экране " + snap.length() + " симв."));
+                ui.post(() -> setStatus("читаю экран · " + snap.length() + " симв."));
             } else {
-                ui.post(() -> setStatus("жду ответ Chrome"));
+                ui.post(() -> setStatus("читаю экран Chrome"));
             }
-            tryReadClipboard("wait");
         }
-        stopClipListen();
         ChromeAiAccessibilityService.endCapture();
         try { ClipBridgeService.stop(this); } catch (Exception ignored) {}
 
         String ans = sChromeAnswer;
         if (TextUtils.isEmpty(ans)) {
-            // Last chance: take a11y best even if emit threshold missed.
             final String late = ChromeAiAccessibilityService.getBestCandidate();
-            if (!TextUtils.isEmpty(late) && late.length() >= 36) {
+            if (!TextUtils.isEmpty(late) && late.length() >= 40) {
                 ans = late;
                 sChromeSource = "a11y-late";
                 ui.post(() -> {
@@ -1403,14 +1400,12 @@ public class MainActivity extends AppCompatActivity {
             }
         }
         if (TextUtils.isEmpty(ans)) {
-            String why = !isOurA11yEnabled()
-                    ? "доступ CGB AI выкл — включите или скопируйте ответ в Chrome"
-                    : "текст ответа не считан — скопируйте ответ в Chrome (долгое нажатие → Копировать)";
-            throw new Exception(why);
+            throw new Exception(
+                    "не удалось прочитать ответ с экрана — запасной путь: скопируйте и нажмите «Отправить ответ на часы»");
         }
         ui.post(() -> {
             setStatus("ответ пойман");
-            log("источник: " + (sChromeSource != null ? sChromeSource : "?"));
+            log("источник: " + (sChromeSource != null ? sChromeSource : "a11y") + " (без буфера)");
         });
         return cleanupLlm(ans);
     }
