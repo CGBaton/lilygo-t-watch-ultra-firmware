@@ -96,12 +96,14 @@ public class MainActivity extends AppCompatActivity {
     /** Max UTF-8 bytes of answer text per A: line (watch reassembles lines). */
     private static final int A_LINE_PAYLOAD = 96;
     /** Google Search AI Mode (Chrome «Режим ИИ»). */
-    private static final long CHROME_AI_WAIT_MS = 90000;
+    private static final long CHROME_AI_WAIT_MS = 120000;
+    private static final long CLIP_POLL_MS = 600;
 
     private static volatile MainActivity sActive;
     private static volatile CountDownLatch sChromeLatch;
     private static volatile String sChromeAnswer;
     private static volatile String sChromeSource;
+    private static volatile boolean sChromeDelivered;
 
     private TextView statusText;
     private TextView answerText;
@@ -117,6 +119,15 @@ public class MainActivity extends AppCompatActivity {
     private ClipboardManager clipboard;
     private boolean clipListening;
     private String clipWaitQuery = "";
+    private String lastSeenClip = "";
+    private final Runnable clipPollRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!clipListening) return;
+            tryReadClipboard("poll");
+            if (clipListening) ui.postDelayed(this, CLIP_POLL_MS);
+        }
+    };
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService net = Executors.newSingleThreadExecutor();
@@ -257,18 +268,33 @@ public class MainActivity extends AppCompatActivity {
         if (a != null) a.ui.post(a::refreshA11yStatus);
     }
 
+    /** Live capture status while Chrome AI Mode is open. */
+    public static void onChromeCaptureProgress(String status) {
+        MainActivity a = sActive;
+        if (a == null || TextUtils.isEmpty(status)) return;
+        a.ui.post(() -> a.setStatus(status));
+    }
+
     /** Deliver scraped / clipboard Chrome AI Mode answer to waiting ask. */
     public static void deliverChromeAiAnswer(String text, String source) {
         if (TextUtils.isEmpty(text)) return;
-        sChromeAnswer = text.trim();
+        String clean = text.trim();
+        if (sChromeDelivered && clean.equals(sChromeAnswer)) {
+            CountDownLatch again = sChromeLatch;
+            if (again != null) again.countDown();
+            return;
+        }
+        sChromeDelivered = true;
+        sChromeAnswer = clean;
         sChromeSource = source != null ? source : "?";
         CountDownLatch l = sChromeLatch;
         if (l != null) l.countDown();
         MainActivity a = sActive;
         if (a != null) {
             a.ui.post(() -> {
-                a.log("Chrome ИИ (" + sChromeSource + "): " + truncate(text, 160));
-                a.setStatus("Chrome ИИ: ответ получен");
+                a.answerText.setText(clean);
+                a.log("ответ пойман (" + sChromeSource + "): " + truncate(clean, 160));
+                a.setStatus("ответ пойман");
             });
         }
     }
@@ -551,7 +577,8 @@ public class MainActivity extends AppCompatActivity {
             toast("Введите вопрос");
             return;
         }
-        setStatus(softApMode ? "LLM через LTE…" : "Спрашиваем…");
+        setStatus("жду ответ Chrome");
+        answerText.setText("…жду ответ Chrome…");
         net.execute(() -> {
             try {
                 if (softApMode && !ensureCellular(8000)) {
@@ -560,6 +587,10 @@ public class MainActivity extends AppCompatActivity {
                 String answer = askAi(q);
                 if (TextUtils.isEmpty(answer)) throw new Exception("пустой ответ");
                 String safe = sanitizeForWatch(answer);
+                ui.post(() -> {
+                    answerText.setText(safe);
+                    setStatus(connected && notifyReady ? "отправка на часы" : "ответ пойман");
+                });
                 if (softApMode) {
                     findWatchSoftApNetwork();
                     softApPostAnswer(safe);
@@ -569,12 +600,13 @@ public class MainActivity extends AppCompatActivity {
                 }
                 ui.post(() -> {
                     answerText.setText(safe);
-                    setStatus(softApMode ? "Ответ + SoftAP" : (connected ? "Ответ + BLE" : "Ответ"));
+                    setStatus(softApMode ? "ответ SoftAP OK"
+                            : (connected ? "ответ на часы OK" : "ответ пойман (нет BLE)"));
                     log("A: " + truncate(safe, 200));
                 });
             } catch (Exception e) {
                 ui.post(() -> {
-                    setStatus("Ошибка AI");
+                    setStatus("ошибка: " + truncate(e.getMessage(), 72));
                     answerText.setText("Ошибка: " + e.getMessage());
                     log("E: " + e.getMessage());
                 });
@@ -918,7 +950,9 @@ public class MainActivity extends AppCompatActivity {
                     String q = line.substring(2).trim();
                     ui.post(() -> {
                         log("Q: " + q);
-                        setStatus("Спрашиваю AI…");
+                        askEdit.setText(q);
+                        answerText.setText("…");
+                        setStatus("жду ответ Chrome");
                     });
                     handleQuestion(q);
                 }
@@ -939,14 +973,17 @@ public class MainActivity extends AppCompatActivity {
             for (int attempt = 1; attempt <= 2; attempt++) {
                 final int a = attempt;
                 try {
-                    ui.post(() -> setStatus(a == 1 ? "Спрашиваю AI…" : "Повтор AI…"));
+                    ui.post(() -> setStatus(a == 1 ? "жду ответ Chrome" : "повтор: жду ответ Chrome"));
                     answer = askAi(query);
                     if (!TextUtils.isEmpty(answer)) break;
-                    last = new Exception("пустой ответ");
+                    last = new Exception("пустой ответ Chrome ИИ");
                 } catch (Exception e) {
                     last = e;
                     final String em = e.getMessage();
-                    ui.post(() -> log("ask try" + a + ": " + em));
+                    ui.post(() -> {
+                        log("ask try" + a + ": " + em);
+                        setStatus("ошибка: " + truncate(em, 64));
+                    });
                     try { Thread.sleep(700); } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                         break;
@@ -961,24 +998,27 @@ public class MainActivity extends AppCompatActivity {
                     String watchErr = friendlyRuErr(msg);
                     sendLine("E:" + sanitizeErr(watchErr) + "\n");
                     ui.post(() -> {
-                        setStatus("Нет ответа");
+                        setStatus("ошибка: не отправлено — " + truncate(msg, 72));
                         answerText.setText("Ошибка: " + msg);
                         log("E: " + msg);
                     });
                     return;
                 }
                 String safe = sanitizeForWatch(answer);
-                ui.post(() -> answerText.setText(safe));
+                ui.post(() -> {
+                    answerText.setText(safe);
+                    setStatus("отправка на часы");
+                });
                 sendAnswerChunks(safe);
                 ui.post(() -> {
-                    setStatus("BT OK — ответ отправлен");
+                    setStatus("ответ на часы OK");
                     log("A: " + truncate(safe, 200));
                 });
             } catch (Exception e) {
                 String msg = e.getMessage() != null ? e.getMessage() : "ошибка BLE";
                 try { sendLine("E:" + sanitizeErr(friendlyRuErr(msg)) + "\n"); } catch (Exception ignored) {}
                 ui.post(() -> {
-                    setStatus("Ошибка AI");
+                    setStatus("ошибка: не отправлено — " + truncate(msg, 72));
                     answerText.setText("Ошибка: " + msg);
                     log("E: " + msg);
                 });
@@ -995,7 +1035,12 @@ public class MainActivity extends AppCompatActivity {
                 || s.contains("timeout") || s.contains("enotfound") || s.contains("econn")) {
             return "нет интернета на телефоне";
         }
-        if (s.contains("модель не ответила")) return "модель не ответила — Wi‑Fi/LTE";
+        if (s.contains("модель не ответила") || s.contains("chrome")) {
+            return "нет ответа Chrome — скопируйте текст";
+        }
+        if (s.contains("доступ") || s.contains("a11y") || s.contains("скопир")) {
+            return "включите CGB AI или копируйте";
+        }
         if (s.contains("нет ble") || s.contains("write")) return "сбой BLE — подождите";
         String cut = raw.replace('\n', ' ').trim();
         return cut.length() > 90 ? cut.substring(0, 90) : cut;
@@ -1051,32 +1096,69 @@ public class MainActivity extends AppCompatActivity {
     private String askChromeAiMode(String query) throws Exception {
         ui.post(() -> {
             refreshA11yStatus();
-            setStatus("Chrome ИИ…");
+            setStatus("жду ответ Chrome");
+            answerText.setText("…жду ответ Chrome…");
             log("Открываю Режим ИИ: " + truncate(query, 80));
             if (!isOurA11yEnabled()) {
                 log("ВНИМАНИЕ: спец. возможности выкл — включите CGB AI или скопируйте ответ в Chrome");
+                setStatus("жду ответ Chrome · доступ ВЫКЛ — копируйте ответ");
             }
         });
 
         sChromeAnswer = null;
         sChromeSource = null;
+        sChromeDelivered = false;
         sChromeLatch = new CountDownLatch(1);
         clipWaitQuery = query;
+        lastSeenClip = "";
         startClipListen();
         ChromeAiAccessibilityService.beginCapture(query);
 
         ui.post(() -> openChromeAiModeUrl(query));
 
-        boolean ok = sChromeLatch.await(CHROME_AI_WAIT_MS, TimeUnit.MILLISECONDS);
+        // Mid-wait progress + late clipboard/a11y best-candidate rescue.
+        long deadline = System.currentTimeMillis() + CHROME_AI_WAIT_MS;
+        boolean ok = false;
+        while (System.currentTimeMillis() < deadline) {
+            long left = deadline - System.currentTimeMillis();
+            ok = sChromeLatch.await(Math.min(2500, Math.max(200, left)), TimeUnit.MILLISECONDS);
+            if (ok || sChromeDelivered) break;
+            String best = ChromeAiAccessibilityService.getBestCandidate();
+            if (!TextUtils.isEmpty(best) && best.length() >= 36) {
+                final String snap = best;
+                ui.post(() -> setStatus("жду ответ Chrome · на экране " + snap.length() + " симв."));
+            } else {
+                ui.post(() -> setStatus("жду ответ Chrome"));
+            }
+            tryReadClipboard("wait");
+        }
         stopClipListen();
         ChromeAiAccessibilityService.endCapture();
 
         String ans = sChromeAnswer;
-        if (!ok || TextUtils.isEmpty(ans)) {
-            throw new Exception(
-                    "нет ответа Chrome ИИ — включите доступ CGB AI или скопируйте ответ в Chrome");
+        if (TextUtils.isEmpty(ans)) {
+            // Last chance: take a11y best even if emit threshold missed.
+            final String late = ChromeAiAccessibilityService.getBestCandidate();
+            if (!TextUtils.isEmpty(late) && late.length() >= 36) {
+                ans = late;
+                sChromeSource = "a11y-late";
+                ui.post(() -> {
+                    answerText.setText(late);
+                    setStatus("ответ пойман");
+                    log("ответ пойман (a11y-late)");
+                });
+            }
         }
-        ui.post(() -> log("источник: " + (sChromeSource != null ? sChromeSource : "?")));
+        if (TextUtils.isEmpty(ans)) {
+            String why = !isOurA11yEnabled()
+                    ? "доступ CGB AI выкл — включите или скопируйте ответ в Chrome"
+                    : "текст ответа не считан — скопируйте ответ в Chrome (долгое нажатие → Копировать)";
+            throw new Exception(why);
+        }
+        ui.post(() -> {
+            setStatus("ответ пойман");
+            log("источник: " + (sChromeSource != null ? sChromeSource : "?"));
+        });
         return cleanupLlm(ans);
     }
 
@@ -1116,7 +1198,12 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private final ClipboardManager.OnPrimaryClipChangedListener clipListener = () -> {
-        if (!clipListening || clipboard == null) return;
+        if (!clipListening) return;
+        tryReadClipboard("change");
+    };
+
+    private void tryReadClipboard(String reason) {
+        if (!clipListening || clipboard == null || sChromeDelivered) return;
         try {
             if (!clipboard.hasPrimaryClip()) return;
             ClipData data = clipboard.getPrimaryClip();
@@ -1124,14 +1211,26 @@ public class MainActivity extends AppCompatActivity {
             CharSequence cs = data.getItemAt(0).coerceToText(this);
             if (cs == null) return;
             String text = cs.toString().trim();
-            if (text.length() < 40) return;
+            if (text.length() < 28) return;
+            if (text.equals(lastSeenClip)) return;
             String q = clipWaitQuery;
-            if (q != null && text.equalsIgnoreCase(q)) return;
+            if (q != null && !q.isEmpty()) {
+                if (text.equalsIgnoreCase(q)) return;
+                if (text.length() < q.length() + 20 && text.toLowerCase(Locale.ROOT)
+                        .contains(q.toLowerCase(Locale.ROOT))) {
+                    return;
+                }
+            }
+            lastSeenClip = text;
+            log("буфер (" + reason + "): " + truncate(text, 80));
             deliverChromeAiAnswer(text, "clipboard");
+        } catch (SecurityException se) {
+            // Android 10+ may block background clipboard reads — change listener still helps.
+            log("clipboard denied — скопируйте ответ ещё раз или включите CGB AI");
         } catch (Exception e) {
             log("clipboard: " + e.getMessage());
         }
-    };
+    }
 
     private void startClipListen() {
         clipListening = true;
@@ -1140,11 +1239,14 @@ public class MainActivity extends AppCompatActivity {
                 clipboard.addPrimaryClipChangedListener(clipListener);
             } catch (Exception ignored) {}
         }
+        ui.removeCallbacks(clipPollRunnable);
+        ui.postDelayed(clipPollRunnable, CLIP_POLL_MS);
     }
 
     private void stopClipListen() {
         clipListening = false;
         clipWaitQuery = "";
+        ui.removeCallbacks(clipPollRunnable);
         if (clipboard != null) {
             try {
                 clipboard.removePrimaryClipChangedListener(clipListener);

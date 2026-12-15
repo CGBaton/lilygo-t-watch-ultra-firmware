@@ -8,7 +8,7 @@
     <string name="ask">Спросить</string>
     <string name="status_idle">Ожидание</string>
     <string name="answer_placeholder">Ответ Chrome «Режим ИИ» появится здесь и уйдёт на часы</string>
-    <string name="hint_api">Вопрос с часов открывает Google Chrome AI Mode (udm=50). Включите спец. возможности CGB AI, чтобы ответ считался с экрана. Запасной путь: скопируйте ответ в Chrome — он уйдёт на часы.</string>
+    <string name="hint_api">Вопрос с часов открывает Chrome «Режим ИИ». Статус: жду ответ Chrome → ответ пойман → отправка на часы. Включите доступ CGB AI. Если авто-чтение мимо — долгое нажатие на ответ → Копировать.</string>
     <string name="save_key">Открыть доступ</string>
     <string name="api_hint">не нужен — используйте Chrome ИИ</string>
     <string name="ask_hint">тест вопроса</string>
