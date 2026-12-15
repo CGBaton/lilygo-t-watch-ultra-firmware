@@ -16,13 +16,17 @@ import android.bluetooth.le.ScanCallback;
 import android.bluetooth.le.ScanFilter;
 import android.bluetooth.le.ScanResult;
 import android.bluetooth.le.ScanSettings;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
+import android.net.Uri;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.os.Build;
@@ -30,7 +34,9 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelUuid;
+import android.provider.Settings;
 import android.text.TextUtils;
+import android.view.accessibility.AccessibilityManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.TextView;
@@ -67,7 +73,8 @@ import java.util.regex.Pattern;
 
 /**
  * Companion: BLE AI only (CGB-AI NUS). SoftAP CGB-WATCH is Notes photos on the watch —
- * not used by this AI path. Watch notifies Q:&lt;text&gt;\n ; phone writes A:/E: lines.
+ * not used by this AI path. Watch notifies Q:&lt;text&gt;\n ; phone opens Chrome «Режим ИИ»
+ * (google.com/search?udm=50) and forwards that answer over BLE.
  */
 public class MainActivity extends AppCompatActivity {
 
@@ -80,10 +87,6 @@ public class MainActivity extends AppCompatActivity {
     private static final String WATCH_AP = "CGB-WATCH";
     private static final String SOFTAP_BASE = "http://192.168.4.1";
     private static final String PREFS = "cgb_ai_bt";
-    /** Google AI Studio / Gemini API key (AIza…). Closest public Google path to Chrome AI. */
-    private static final String KEY_GEMINI = "gemini_key";
-    /** Legacy pref — migrated if value looks like AIza… */
-    private static final String KEY_OPENAI = "openai_key";
     private static final String KEY_LAST_ADDR = "last_ble_addr";
     private static final int REQ_PERMS = 42;
     /** Fast retry after watch sleep drops GATT — watch re-advertises on wake. */
@@ -92,19 +95,18 @@ public class MainActivity extends AppCompatActivity {
     private static final int BLE_CHUNK_BYTES = 72;
     /** Max UTF-8 bytes of answer text per A: line (watch reassembles lines). */
     private static final int A_LINE_PAYLOAD = 96;
-    /** Gemini models to try (Google Generative Language API). */
-    private static final String[] GEMINI_MODELS = {
-            "gemini-2.0-flash",
-            "gemini-1.5-flash",
-            "gemini-1.5-flash-latest"
-    };
-    /** Watch-only formatting (not content mimicry). */
-    private static final String GEMINI_WATCH_FORMAT =
-            "Ответь на языке вопроса. Формулы пиши обычным текстом в одну строку, без markdown.";
+    /** Google Search AI Mode (Chrome «Режим ИИ»). */
+    private static final long CHROME_AI_WAIT_MS = 90000;
+
+    private static volatile MainActivity sActive;
+    private static volatile CountDownLatch sChromeLatch;
+    private static volatile String sChromeAnswer;
+    private static volatile String sChromeSource;
 
     private TextView statusText;
     private TextView answerText;
     private TextView logText;
+    private TextView a11yStatusText;
     private EditText apiKeyEdit;
     private EditText askEdit;
     private Button btnConnect;
@@ -112,6 +114,9 @@ public class MainActivity extends AppCompatActivity {
     private Button btnSoftAp;
     private Button btnAsk;
     private boolean notifyReady;
+    private ClipboardManager clipboard;
+    private boolean clipListening;
+    private String clipWaitQuery = "";
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService net = Executors.newSingleThreadExecutor();
@@ -156,10 +161,12 @@ public class MainActivity extends AppCompatActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
+        sActive = this;
 
         statusText = findViewById(R.id.statusText);
         answerText = findViewById(R.id.answerText);
         logText = findViewById(R.id.logText);
+        a11yStatusText = findViewById(R.id.a11yStatusText);
         apiKeyEdit = findViewById(R.id.apiKeyEdit);
         askEdit = findViewById(R.id.askEdit);
         btnConnect = findViewById(R.id.btnConnect);
@@ -169,16 +176,8 @@ public class MainActivity extends AppCompatActivity {
         Button btnSaveKey = findViewById(R.id.btnSaveKey);
 
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
-        String gemini = sp.getString(KEY_GEMINI, "");
-        if (TextUtils.isEmpty(gemini)) {
-            String legacy = sp.getString(KEY_OPENAI, "");
-            if (legacy != null && legacy.startsWith("AIza")) {
-                gemini = legacy;
-                sp.edit().putString(KEY_GEMINI, gemini).apply();
-            }
-        }
-        apiKeyEdit.setText(gemini);
         lastBleAddr = sp.getString(KEY_LAST_ADDR, "");
+        clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
 
         BluetoothManager bm = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
         btAdapter = bm != null ? bm.getAdapter() : null;
@@ -194,19 +193,84 @@ public class MainActivity extends AppCompatActivity {
         });
         btnAsk.setOnClickListener(v -> askFromPhoneUi());
         btnSaveKey.setOnClickListener(v -> {
-            String k = apiKeyEdit.getText() != null ? apiKeyEdit.getText().toString().trim() : "";
-            sp.edit().putString(KEY_GEMINI, k).apply();
-            toast(k.isEmpty() ? "Ключ Google очищен" : "Ключ Gemini сохранён");
-            log("Gemini: " + (k.isEmpty() ? "нет ключа" : "ключ OK (AIza…)"));
+            try {
+                startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                toast("Включите службу CGB AI");
+                log("Открыты настройки спец. возможностей");
+            } catch (Exception e) {
+                toast("Откройте Настройки → Специальные возможности → CGB AI");
+            }
         });
 
         setStatus("Ожидание");
-        log("BLE → Google Gemini. Нужен ключ AI Studio (aistudio.google.com). SoftAP не для AI.");
+        log("Chrome ИИ: вопрос → google.com/search?udm=50 → ответ на часы. SoftAP не для AI.");
+        refreshA11yStatus();
         bindCellularForAi();
-        // Auto-start link if we already paired before (no Connect tap needed).
         ui.postDelayed(() -> {
             if (userWantsBleLink && !connected) startConnectFlow();
         }, 600);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        sActive = this;
+        refreshA11yStatus();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (sActive == this) sActive = null;
+        stopClipListen();
+        ChromeAiAccessibilityService.endCapture();
+        disconnectAll();
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm != null && cellCb != null) {
+            try { cm.unregisterNetworkCallback(cellCb); } catch (Exception ignored) {}
+            cellCb = null;
+        }
+        net.shutdownNow();
+        super.onDestroy();
+    }
+
+    private void refreshA11yStatus() {
+        boolean on = isOurA11yEnabled();
+        if (a11yStatusText != null) {
+            a11yStatusText.setText(on
+                    ? "Доступ Chrome ИИ: ВКЛ"
+                    : "Доступ Chrome ИИ: ВЫКЛ — нажмите кнопку ниже");
+        }
+    }
+
+    private boolean isOurA11yEnabled() {
+        AccessibilityManager am =
+                (AccessibilityManager) getSystemService(Context.ACCESSIBILITY_SERVICE);
+        if (am == null) return false;
+        String enabled = Settings.Secure.getString(
+                getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+        return enabled != null && enabled.contains(ChromeAiAccessibilityService.class.getName());
+    }
+
+    /** Called from {@link ChromeAiAccessibilityService}. */
+    public static void onChromeA11yState(boolean enabled) {
+        MainActivity a = sActive;
+        if (a != null) a.ui.post(a::refreshA11yStatus);
+    }
+
+    /** Deliver scraped / clipboard Chrome AI Mode answer to waiting ask. */
+    public static void deliverChromeAiAnswer(String text, String source) {
+        if (TextUtils.isEmpty(text)) return;
+        sChromeAnswer = text.trim();
+        sChromeSource = source != null ? source : "?";
+        CountDownLatch l = sChromeLatch;
+        if (l != null) l.countDown();
+        MainActivity a = sActive;
+        if (a != null) {
+            a.ui.post(() -> {
+                a.log("Chrome ИИ (" + sChromeSource + "): " + truncate(text, 160));
+                a.setStatus("Chrome ИИ: ответ получен");
+            });
+        }
     }
 
     private void scheduleBleReconnect(long delayMs) {
@@ -961,16 +1025,13 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * Watch Q → Google Gemini (public Google Generative Language API) → BLE A:.
-     * Chrome AI mode has no public API; Gemini is the supported Google backend.
-     * SoftAP is not used.
+     * Watch Q → Chrome «Режим ИИ» (google.com/search?udm=50) → scrape/clipboard → BLE A:.
+     * SoftAP is not used. Gemini API is not used.
      */
     private String askAi(String query) throws Exception {
         String q = normalizeQuery(query);
-        SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
-        String key = resolveGeminiKey(sp);
 
-        // 0) Local arithmetic only (no content invention)
+        // Local arithmetic only
         try {
             String math = tryLocalMath(q);
             if (!TextUtils.isEmpty(math)) {
@@ -981,123 +1042,114 @@ public class MainActivity extends AppCompatActivity {
             ui.post(() -> log("math: " + e.getMessage()));
         }
 
-        // 1) Primary: Google Gemini API (same product family as Chrome/Google AI)
-        if (!TextUtils.isEmpty(key)) {
-            Exception last = null;
-            for (String model : GEMINI_MODELS) {
+        return askChromeAiMode(q);
+    }
+
+    /**
+     * Opens Google AI Mode in Chrome and waits for AccessibilityService and/or clipboard.
+     */
+    private String askChromeAiMode(String query) throws Exception {
+        ui.post(() -> {
+            refreshA11yStatus();
+            setStatus("Chrome ИИ…");
+            log("Открываю Режим ИИ: " + truncate(query, 80));
+            if (!isOurA11yEnabled()) {
+                log("ВНИМАНИЕ: спец. возможности выкл — включите CGB AI или скопируйте ответ в Chrome");
+            }
+        });
+
+        sChromeAnswer = null;
+        sChromeSource = null;
+        sChromeLatch = new CountDownLatch(1);
+        clipWaitQuery = query;
+        startClipListen();
+        ChromeAiAccessibilityService.beginCapture(query);
+
+        ui.post(() -> openChromeAiModeUrl(query));
+
+        boolean ok = sChromeLatch.await(CHROME_AI_WAIT_MS, TimeUnit.MILLISECONDS);
+        stopClipListen();
+        ChromeAiAccessibilityService.endCapture();
+
+        String ans = sChromeAnswer;
+        if (!ok || TextUtils.isEmpty(ans)) {
+            throw new Exception(
+                    "нет ответа Chrome ИИ — включите доступ CGB AI или скопируйте ответ в Chrome");
+        }
+        ui.post(() -> log("источник: " + (sChromeSource != null ? sChromeSource : "?")));
+        return cleanupLlm(ans);
+    }
+
+    /** Intent to Chrome / Google with AI Mode URL (udm=50). */
+    private void openChromeAiModeUrl(String query) {
+        try {
+            String url = "https://www.google.com/search?udm=50&hl=ru&q="
+                    + URLEncoder.encode(query, "UTF-8");
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            String[] pkgs = {
+                    "com.android.chrome",
+                    "com.chrome.beta",
+                    "com.chrome.dev",
+                    "com.google.android.googlequicksearchbox"
+            };
+            boolean launched = false;
+            for (String pkg : pkgs) {
                 try {
-                    String gem = askGemini(q, key, model);
-                    if (!TextUtils.isEmpty(gem)) {
-                        ui.post(() -> log("gemini " + model));
-                        return gem;
-                    }
-                } catch (Exception e) {
-                    last = e;
-                    ui.post(() -> log("gemini " + model + ": " + e.getMessage()));
+                    Intent p = new Intent(intent);
+                    p.setPackage(pkg);
+                    startActivity(p);
+                    launched = true;
+                    log("открыто: " + pkg);
+                    break;
+                } catch (Exception ignored) {
+                    // try next
                 }
             }
-            if (last != null) {
-                throw new Exception("Gemini: " + last.getMessage());
-            }
-        }
-
-        // 2) Soft fallbacks only if no Gemini key / empty — not prompt-mimic
-        String topic = stripRuQuestionNoise(q);
-        String wikiQ = topic.isEmpty() ? q : topic;
-        try {
-            String wiki = askWikipediaFuzzy("ru", wikiQ, 900);
-            if (!TextUtils.isEmpty(wiki) && !looksLikeBiography(wiki)) {
-                ui.post(() -> log("wiki fallback (нет/сбой Gemini)"));
-                return wiki;
+            if (!launched) {
+                startActivity(intent);
+                log("открыто: браузер по умолчанию");
             }
         } catch (Exception e) {
-            ui.post(() -> log("Wiki: " + e.getMessage()));
+            log("не удалось открыть Chrome ИИ: " + e.getMessage());
         }
-
-        if (TextUtils.isEmpty(key)) {
-            throw new Exception("нужен ключ Gemini — aistudio.google.com");
-        }
-        throw new Exception("Gemini не ответил — проверьте ключ и интернет");
     }
 
-    private static String resolveGeminiKey(SharedPreferences sp) {
-        String k = sp.getString(KEY_GEMINI, "");
-        if (!TextUtils.isEmpty(k)) return k.trim();
-        String legacy = sp.getString(KEY_OPENAI, "");
-        if (legacy != null && legacy.trim().startsWith("AIza")) return legacy.trim();
-        return "";
+    private final ClipboardManager.OnPrimaryClipChangedListener clipListener = () -> {
+        if (!clipListening || clipboard == null) return;
+        try {
+            if (!clipboard.hasPrimaryClip()) return;
+            ClipData data = clipboard.getPrimaryClip();
+            if (data == null || data.getItemCount() < 1) return;
+            CharSequence cs = data.getItemAt(0).coerceToText(this);
+            if (cs == null) return;
+            String text = cs.toString().trim();
+            if (text.length() < 40) return;
+            String q = clipWaitQuery;
+            if (q != null && text.equalsIgnoreCase(q)) return;
+            deliverChromeAiAnswer(text, "clipboard");
+        } catch (Exception e) {
+            log("clipboard: " + e.getMessage());
+        }
+    };
+
+    private void startClipListen() {
+        clipListening = true;
+        if (clipboard != null) {
+            try {
+                clipboard.addPrimaryClipChangedListener(clipListener);
+            } catch (Exception ignored) {}
+        }
     }
 
-    /** Google Generative Language API — forward watch question, return model text. */
-    private String askGemini(String query, String apiKey, String model) throws Exception {
-        String url = "https://generativelanguage.googleapis.com/v1beta/models/"
-                + model + ":generateContent?key=" + URLEncoder.encode(apiKey, "UTF-8");
-        URL u = new URL(url);
-        HttpURLConnection c = openAiHttp(u);
-        c.setConnectTimeout(15000);
-        c.setReadTimeout(60000);
-        c.setRequestMethod("POST");
-        c.setDoOutput(true);
-        c.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-        c.setRequestProperty("Accept", "application/json");
-        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.6.5 (Android; BLE; Gemini)");
-
-        JSONObject root = new JSONObject();
-        JSONObject sys = new JSONObject();
-        JSONArray sysParts = new JSONArray();
-        sysParts.put(new JSONObject().put("text", GEMINI_WATCH_FORMAT));
-        sys.put("parts", sysParts);
-        root.put("systemInstruction", sys);
-
-        JSONArray contents = new JSONArray();
-        JSONObject user = new JSONObject();
-        JSONArray parts = new JSONArray();
-        parts.put(new JSONObject().put("text", query));
-        user.put("role", "user");
-        user.put("parts", parts);
-        contents.put(user);
-        root.put("contents", contents);
-
-        JSONObject gen = new JSONObject();
-        gen.put("temperature", 0.7);
-        gen.put("maxOutputTokens", 1024);
-        root.put("generationConfig", gen);
-
-        byte[] payload = root.toString().getBytes(StandardCharsets.UTF_8);
-        try (OutputStream os = c.getOutputStream()) {
-            os.write(payload);
+    private void stopClipListen() {
+        clipListening = false;
+        clipWaitQuery = "";
+        if (clipboard != null) {
+            try {
+                clipboard.removePrimaryClipChangedListener(clipListener);
+            } catch (Exception ignored) {}
         }
-        int code = c.getResponseCode();
-        InputStream is = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
-        String resp = readStream(is);
-        if (code == 401 || code == 403) throw new Exception("ключ Gemini отклонён (" + code + ")");
-        if (code == 429) throw new Exception("лимит Gemini — подождите");
-        if (code < 200 || code >= 300) {
-            String err = resp != null && resp.length() > 120 ? resp.substring(0, 120) : resp;
-            throw new Exception("HTTP " + code + (err != null ? (" " + err) : ""));
-        }
-        JSONObject jo = new JSONObject(resp);
-        JSONArray cands = jo.optJSONArray("candidates");
-        if (cands == null || cands.length() == 0) {
-            JSONObject fb = jo.optJSONObject("promptFeedback");
-            if (fb != null) throw new Exception("Gemini blocked: " + fb.optString("blockReason", "?"));
-            throw new Exception("пустой candidates");
-        }
-        JSONObject content = cands.getJSONObject(0).optJSONObject("content");
-        if (content == null) throw new Exception("нет content");
-        JSONArray outParts = content.optJSONArray("parts");
-        if (outParts == null || outParts.length() == 0) throw new Exception("нет parts");
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < outParts.length(); i++) {
-            String t = outParts.getJSONObject(i).optString("text", "");
-            if (!t.isEmpty()) {
-                if (sb.length() > 0) sb.append(' ');
-                sb.append(t);
-            }
-        }
-        String text = cleanupLlm(sb.toString());
-        if (TextUtils.isEmpty(text)) throw new Exception("пустой текст");
-        return text;
     }
 
     /** Trim / collapse spaces; keep Cyrillic typos as-is for fuzzy wiki. */
@@ -1626,17 +1678,5 @@ public class MainActivity extends AppCompatActivity {
 
     private void toast(String s) {
         ui.post(() -> Toast.makeText(this, s, Toast.LENGTH_SHORT).show());
-    }
-
-    @Override
-    protected void onDestroy() {
-        disconnectAll();
-        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-        if (cm != null && cellCb != null) {
-            try { cm.unregisterNetworkCallback(cellCb); } catch (Exception ignored) {}
-            cellCb = null;
-        }
-        net.shutdownNow();
-        super.onDestroy();
     }
 }

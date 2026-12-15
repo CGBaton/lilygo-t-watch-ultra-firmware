@@ -1,15 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">CGB AI</string>
-    <string name="subtitle">Часы ↔ BLE · Google Gemini · авто‑переподключение</string>
+    <string name="subtitle">Часы ↔ BLE · Chrome «Режим ИИ» · без SoftAP</string>
     <string name="connect">Подключить</string>
     <string name="disconnect">Стоп</string>
     <string name="softap">Wi‑Fi SoftAP</string>
     <string name="ask">Спросить</string>
     <string name="status_idle">Ожидание</string>
-    <string name="answer_placeholder">Ответ Gemini появится здесь и уйдёт на часы</string>
-    <string name="hint_api">Ключ Google AI Studio (Gemini). Chrome AI mode без публичного API — используем Gemini. SoftAP не для AI.</string>
-    <string name="save_key">Сохранить ключ</string>
-    <string name="api_hint">AIza… из aistudio.google.com</string>
-    <string name="ask_hint">вопрос с часов / тест</string>
+    <string name="answer_placeholder">Ответ Chrome «Режим ИИ» появится здесь и уйдёт на часы</string>
+    <string name="hint_api">Вопрос с часов открывает Google Chrome AI Mode (udm=50). Включите спец. возможности CGB AI, чтобы ответ считался с экрана. Запасной путь: скопируйте ответ в Chrome — он уйдёт на часы.</string>
+    <string name="save_key">Открыть доступ</string>
+    <string name="api_hint">не нужен — используйте Chrome ИИ</string>
+    <string name="ask_hint">тест вопроса</string>
+    <string name="a11y_desc">CGB AI читает ответ Google Chrome «Режим ИИ» на экране и отправляет его на часы по Bluetooth. Без SoftAP.</string>
+    <string name="chrome_ai_title">CHROME ИИ</string>
+    <string name="btn_a11y">Включить доступ Chrome ИИ</string>
+    <string name="btn_test_chrome">Тест Chrome ИИ</string>
 </resources>

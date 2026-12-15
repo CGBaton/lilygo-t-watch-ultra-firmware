@@ -167,7 +167,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="22dp"
-            android:text="КЛЮЧ GEMINI"
+            android:text="@string/chrome_ai_title"
             android:textColor="@color/cgb_dim"
             android:textSize="11sp"
             android:letterSpacing="0.2"
@@ -182,29 +182,34 @@
             android:textSize="11sp"
             android:fontFamily="monospace" />
 
-        <EditText
-            android:id="@+id/apiKeyEdit"
+        <TextView
+            android:id="@+id/a11yStatusText"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
             android:background="@drawable/bg_panel"
-            android:hint="@string/api_hint"
-            android:textColorHint="@color/cgb_dim"
-            android:textColor="@color/cgb_fg"
             android:padding="14dp"
-            android:inputType="textPassword"
-            android:importantForAutofill="no"
-            android:fontFamily="monospace"
-            android:textSize="13sp" />
+            android:text="Доступ: выкл"
+            android:textColor="@color/cgb_fg"
+            android:textSize="13sp"
+            android:fontFamily="monospace" />
+
+        <!-- Kept hidden for layout id stability; Gemini key UI removed. -->
+        <EditText
+            android:id="@+id/apiKeyEdit"
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            android:visibility="gone"
+            android:importantForAutofill="no" />
 
         <androidx.appcompat.widget.AppCompatButton
             android:id="@+id/btnSaveKey"
-            style="@style/CgbButton.Outline"
+            style="@style/CgbButton"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:text="@string/save_key"
-            android:textColor="@color/cgb_btn_label_on_outline" />
+            android:text="@string/btn_a11y"
+            android:textColor="@color/cgb_btn_label_on_fill" />
 
         <View
             android:layout_width="match_parent"
