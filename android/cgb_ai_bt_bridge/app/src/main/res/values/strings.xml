@@ -1,15 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">CGB AI</string>
-    <string name="subtitle">Часы ↔ BLE · авто‑переподключение · интернет на телефоне</string>
+    <string name="subtitle">Часы ↔ BLE · Google Gemini · авто‑переподключение</string>
     <string name="connect">Подключить</string>
     <string name="disconnect">Стоп</string>
     <string name="softap">Wi‑Fi SoftAP</string>
     <string name="ask">Спросить</string>
     <string name="status_idle">Ожидание</string>
-    <string name="answer_placeholder">Ответ появится здесь и уйдёт на часы</string>
-    <string name="hint_api">Откройте AI на часах. Без ключа — Википедия/LLM. Опц. OpenAI sk-…</string>
+    <string name="answer_placeholder">Ответ Gemini появится здесь и уйдёт на часы</string>
+    <string name="hint_api">Ключ Google AI Studio (Gemini). Chrome AI mode без публичного API — используем Gemini. SoftAP не для AI.</string>
     <string name="save_key">Сохранить ключ</string>
-    <string name="api_hint">sk-… необязательно</string>
-    <string name="ask_hint">короткий вопрос</string>
+    <string name="api_hint">AIza… из aistudio.google.com</string>
+    <string name="ask_hint">вопрос с часов / тест</string>
 </resources>

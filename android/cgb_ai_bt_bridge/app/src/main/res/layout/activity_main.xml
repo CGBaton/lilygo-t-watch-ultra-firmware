@@ -167,7 +167,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="22dp"
-            android:text="КЛЮЧ API"
+            android:text="КЛЮЧ GEMINI"
             android:textColor="@color/cgb_dim"
             android:textSize="11sp"
             android:letterSpacing="0.2"

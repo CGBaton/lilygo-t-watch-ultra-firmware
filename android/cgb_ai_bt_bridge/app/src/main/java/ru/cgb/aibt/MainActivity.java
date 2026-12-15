@@ -80,6 +80,9 @@ public class MainActivity extends AppCompatActivity {
     private static final String WATCH_AP = "CGB-WATCH";
     private static final String SOFTAP_BASE = "http://192.168.4.1";
     private static final String PREFS = "cgb_ai_bt";
+    /** Google AI Studio / Gemini API key (AIza…). Closest public Google path to Chrome AI. */
+    private static final String KEY_GEMINI = "gemini_key";
+    /** Legacy pref — migrated if value looks like AIza… */
     private static final String KEY_OPENAI = "openai_key";
     private static final String KEY_LAST_ADDR = "last_ble_addr";
     private static final int REQ_PERMS = 42;
@@ -89,6 +92,15 @@ public class MainActivity extends AppCompatActivity {
     private static final int BLE_CHUNK_BYTES = 72;
     /** Max UTF-8 bytes of answer text per A: line (watch reassembles lines). */
     private static final int A_LINE_PAYLOAD = 96;
+    /** Gemini models to try (Google Generative Language API). */
+    private static final String[] GEMINI_MODELS = {
+            "gemini-2.0-flash",
+            "gemini-1.5-flash",
+            "gemini-1.5-flash-latest"
+    };
+    /** Watch-only formatting (not content mimicry). */
+    private static final String GEMINI_WATCH_FORMAT =
+            "Ответь на языке вопроса. Формулы пиши обычным текстом в одну строку, без markdown.";
 
     private TextView statusText;
     private TextView answerText;
@@ -157,7 +169,15 @@ public class MainActivity extends AppCompatActivity {
         Button btnSaveKey = findViewById(R.id.btnSaveKey);
 
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
-        apiKeyEdit.setText(sp.getString(KEY_OPENAI, ""));
+        String gemini = sp.getString(KEY_GEMINI, "");
+        if (TextUtils.isEmpty(gemini)) {
+            String legacy = sp.getString(KEY_OPENAI, "");
+            if (legacy != null && legacy.startsWith("AIza")) {
+                gemini = legacy;
+                sp.edit().putString(KEY_GEMINI, gemini).apply();
+            }
+        }
+        apiKeyEdit.setText(gemini);
         lastBleAddr = sp.getString(KEY_LAST_ADDR, "");
 
         BluetoothManager bm = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
@@ -175,13 +195,13 @@ public class MainActivity extends AppCompatActivity {
         btnAsk.setOnClickListener(v -> askFromPhoneUi());
         btnSaveKey.setOnClickListener(v -> {
             String k = apiKeyEdit.getText() != null ? apiKeyEdit.getText().toString().trim() : "";
-            sp.edit().putString(KEY_OPENAI, k).apply();
-            toast(k.isEmpty() ? "Ключ очищен — Википедия" : "OpenAI ключ сохранён");
-            log("Ключ API: " + (k.isEmpty() ? "нет (Википедия)" : "OpenAI"));
+            sp.edit().putString(KEY_GEMINI, k).apply();
+            toast(k.isEmpty() ? "Ключ Google очищен" : "Ключ Gemini сохранён");
+            log("Gemini: " + (k.isEmpty() ? "нет ключа" : "ключ OK (AIza…)"));
         });
 
         setStatus("Ожидание");
-        log("BLE AI: откройте AI на часах. Переподключение автоматическое.");
+        log("BLE → Google Gemini. Нужен ключ AI Studio (aistudio.google.com). SoftAP не для AI.");
         bindCellularForAi();
         // Auto-start link if we already paired before (no Connect tap needed).
         ui.postDelayed(() -> {
@@ -940,14 +960,17 @@ public class MainActivity extends AppCompatActivity {
         return out.toString().trim();
     }
 
+    /**
+     * Watch Q → Google Gemini (public Google Generative Language API) → BLE A:.
+     * Chrome AI mode has no public API; Gemini is the supported Google backend.
+     * SoftAP is not used.
+     */
     private String askAi(String query) throws Exception {
         String q = normalizeQuery(query);
-        String topic = stripRuQuestionNoise(q);
-
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
-        String key = sp.getString(KEY_OPENAI, "");
+        String key = resolveGeminiKey(sp);
 
-        // 0) Local math (no network) — works for short classroom calc
+        // 0) Local arithmetic only (no content invention)
         try {
             String math = tryLocalMath(q);
             if (!TextUtils.isEmpty(math)) {
@@ -958,69 +981,123 @@ public class MainActivity extends AppCompatActivity {
             ui.post(() -> log("math: " + e.getMessage()));
         }
 
-        // 1) Neural net first — primary path for short / typo RU asks
-        if (key != null && key.startsWith("sk-")) {
-            try {
-                String oai = askOpenAi(q, key);
-                if (!TextUtils.isEmpty(oai)) {
-                    ui.post(() -> log("openai"));
-                    return oai;
+        // 1) Primary: Google Gemini API (same product family as Chrome/Google AI)
+        if (!TextUtils.isEmpty(key)) {
+            Exception last = null;
+            for (String model : GEMINI_MODELS) {
+                try {
+                    String gem = askGemini(q, key, model);
+                    if (!TextUtils.isEmpty(gem)) {
+                        ui.post(() -> log("gemini " + model));
+                        return gem;
+                    }
+                } catch (Exception e) {
+                    last = e;
+                    ui.post(() -> log("gemini " + model + ": " + e.getMessage()));
                 }
-            } catch (Exception e) {
-                ui.post(() -> log("OpenAI: " + e.getMessage()));
             }
-        }
-        try {
-            String llm = askPollinations(q);
-            if (!TextUtils.isEmpty(llm)) {
-                ui.post(() -> log("pollinations LLM"));
-                return llm;
+            if (last != null) {
+                throw new Exception("Gemini: " + last.getMessage());
             }
-        } catch (Exception e) {
-            ui.post(() -> log("LLM: " + e.getMessage()));
         }
 
-        // 2) Wikipedia / DDG fallbacks (fuzzy titles for short typos)
+        // 2) Soft fallbacks only if no Gemini key / empty — not prompt-mimic
+        String topic = stripRuQuestionNoise(q);
         String wikiQ = topic.isEmpty() ? q : topic;
         try {
-            String wiki = askWikipediaFuzzy("ru", wikiQ, 700);
+            String wiki = askWikipediaFuzzy("ru", wikiQ, 900);
             if (!TextUtils.isEmpty(wiki) && !looksLikeBiography(wiki)) {
-                ui.post(() -> log("wiki fuzzy"));
+                ui.post(() -> log("wiki fallback (нет/сбой Gemini)"));
                 return wiki;
             }
         } catch (Exception e) {
-            ui.post(() -> log("WikiF: " + e.getMessage()));
-        }
-        if (looksLikeFormulaOrTheorem(q) || looksLikeFormulaOrTheorem(wikiQ)) {
-            try {
-                String fact = askWikipediaFormula(wikiQ.isEmpty() ? q : wikiQ);
-                if (!TextUtils.isEmpty(fact)) {
-                    ui.post(() -> log("wiki formula"));
-                    return fact;
-                }
-            } catch (Exception e) {
-                ui.post(() -> log("wikiF: " + e.getMessage()));
-            }
-        }
-        try {
-            String ddg = askDuckDuckGo(q);
-            if (!TextUtils.isEmpty(ddg) && !looksLikeBiography(ddg)) {
-                ui.post(() -> log("ddg"));
-                return ddg;
-            }
-        } catch (Exception e) {
-            ui.post(() -> log("DDG: " + e.getMessage()));
-        }
-        if (wikiQ.length() < 48) {
-            try {
-                String wiki2 = askWikipediaFuzzy("ru", "что такое " + wikiQ, 700);
-                if (!TextUtils.isEmpty(wiki2) && !looksLikeBiography(wiki2)) return wiki2;
-            } catch (Exception e) {
-                ui.post(() -> log("Wiki2: " + e.getMessage()));
-            }
+            ui.post(() -> log("Wiki: " + e.getMessage()));
         }
 
-        throw new Exception("модель не ответила — проверьте Wi‑Fi/LTE");
+        if (TextUtils.isEmpty(key)) {
+            throw new Exception("нужен ключ Gemini — aistudio.google.com");
+        }
+        throw new Exception("Gemini не ответил — проверьте ключ и интернет");
+    }
+
+    private static String resolveGeminiKey(SharedPreferences sp) {
+        String k = sp.getString(KEY_GEMINI, "");
+        if (!TextUtils.isEmpty(k)) return k.trim();
+        String legacy = sp.getString(KEY_OPENAI, "");
+        if (legacy != null && legacy.trim().startsWith("AIza")) return legacy.trim();
+        return "";
+    }
+
+    /** Google Generative Language API — forward watch question, return model text. */
+    private String askGemini(String query, String apiKey, String model) throws Exception {
+        String url = "https://generativelanguage.googleapis.com/v1beta/models/"
+                + model + ":generateContent?key=" + URLEncoder.encode(apiKey, "UTF-8");
+        URL u = new URL(url);
+        HttpURLConnection c = openAiHttp(u);
+        c.setConnectTimeout(15000);
+        c.setReadTimeout(60000);
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+        c.setRequestProperty("Accept", "application/json");
+        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.6.5 (Android; BLE; Gemini)");
+
+        JSONObject root = new JSONObject();
+        JSONObject sys = new JSONObject();
+        JSONArray sysParts = new JSONArray();
+        sysParts.put(new JSONObject().put("text", GEMINI_WATCH_FORMAT));
+        sys.put("parts", sysParts);
+        root.put("systemInstruction", sys);
+
+        JSONArray contents = new JSONArray();
+        JSONObject user = new JSONObject();
+        JSONArray parts = new JSONArray();
+        parts.put(new JSONObject().put("text", query));
+        user.put("role", "user");
+        user.put("parts", parts);
+        contents.put(user);
+        root.put("contents", contents);
+
+        JSONObject gen = new JSONObject();
+        gen.put("temperature", 0.7);
+        gen.put("maxOutputTokens", 1024);
+        root.put("generationConfig", gen);
+
+        byte[] payload = root.toString().getBytes(StandardCharsets.UTF_8);
+        try (OutputStream os = c.getOutputStream()) {
+            os.write(payload);
+        }
+        int code = c.getResponseCode();
+        InputStream is = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
+        String resp = readStream(is);
+        if (code == 401 || code == 403) throw new Exception("ключ Gemini отклонён (" + code + ")");
+        if (code == 429) throw new Exception("лимит Gemini — подождите");
+        if (code < 200 || code >= 300) {
+            String err = resp != null && resp.length() > 120 ? resp.substring(0, 120) : resp;
+            throw new Exception("HTTP " + code + (err != null ? (" " + err) : ""));
+        }
+        JSONObject jo = new JSONObject(resp);
+        JSONArray cands = jo.optJSONArray("candidates");
+        if (cands == null || cands.length() == 0) {
+            JSONObject fb = jo.optJSONObject("promptFeedback");
+            if (fb != null) throw new Exception("Gemini blocked: " + fb.optString("blockReason", "?"));
+            throw new Exception("пустой candidates");
+        }
+        JSONObject content = cands.getJSONObject(0).optJSONObject("content");
+        if (content == null) throw new Exception("нет content");
+        JSONArray outParts = content.optJSONArray("parts");
+        if (outParts == null || outParts.length() == 0) throw new Exception("нет parts");
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < outParts.length(); i++) {
+            String t = outParts.getJSONObject(i).optString("text", "");
+            if (!t.isEmpty()) {
+                if (sb.length() > 0) sb.append(' ');
+                sb.append(t);
+            }
+        }
+        String text = cleanupLlm(sb.toString());
+        if (TextUtils.isEmpty(text)) throw new Exception("пустой текст");
+        return text;
     }
 
     /** Trim / collapse spaces; keep Cyrillic typos as-is for fuzzy wiki. */
@@ -1040,7 +1117,8 @@ public class MainActivity extends AppCompatActivity {
         String[] prefixes = {
                 "что такое ", "что это ", "кто такой ", "кто такая ",
                 "объясни ", "расскажи ", "скажи ", "помоги ",
-                "как работает ", "как решить ", "что значит ", "определение "
+                "как работает ", "как решить ", "как найти ", "как вычислить ",
+                "как рассчитать ", "что значит ", "определение "
         };
         for (String p : prefixes) {
             if (s.startsWith(p) && s.length() > p.length() + 2) {
@@ -1149,9 +1227,9 @@ public class MainActivity extends AppCompatActivity {
 
     private static boolean looksLikeFormulaOrTheorem(String q) {
         if (q == null) return false;
-        String s = q.toLowerCase(Locale.ROOT);
+        String s = q.toLowerCase(new Locale("ru"));
         return s.contains("теорем") || s.contains("формул") || s.contains("уравнен")
-                || s.contains("закон ") || s.contains("правило") || s.contains("тождеств")
+                || s.contains("закон") || s.contains("правило") || s.contains("тождеств")
                 || s.contains("theorem") || s.contains("formula") || s.contains("vieta")
                 || s.contains("виет");
     }
@@ -1252,73 +1330,6 @@ public class MainActivity extends AppCompatActivity {
         return Double.parseDouble(mathSrc.substring(start, mathPos));
     }
 
-    /** Free text LLM via pollinations.ai (no API key). BLE AI path. */
-    private String askPollinations(String query) throws Exception {
-        String prompt = "Ты помощник для часов. Ответь кратко и ясно по-русски (1–4 коротких предложения). "
-                + "Понимай опечатки и сокращения, исправляй молча. Не используй markdown, списки, латиницу "
-                + "без нужды. Если вопрос неясен — дай самый вероятный краткий ответ. Вопрос: "
-                + query;
-        // Prefer OpenAI-compatible POST (more reliable than huge GET URLs with Cyrillic)
-        try {
-            String post = askPollinationsPost(prompt);
-            if (!TextUtils.isEmpty(post)) return cleanupLlm(post);
-        } catch (Exception e) {
-            ui.post(() -> log("LLM POST: " + e.getMessage()));
-        }
-        String url = "https://text.pollinations.ai/" + URLEncoder.encode(prompt, "UTF-8");
-        URL u = new URL(url);
-        HttpURLConnection c = openAiHttp(u);
-        c.setConnectTimeout(12000);
-        c.setReadTimeout(40000);
-        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.6.3 (Android; BLE)");
-        c.setRequestProperty("Accept", "text/plain");
-        int code = c.getResponseCode();
-        InputStream is = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
-        String body = readStream(is);
-        if (code == 402 || code == 429) return null;
-        if (code < 200 || code >= 300) throw new Exception("LLM HTTP " + code);
-        return cleanupLlm(body);
-    }
-
-    private String askPollinationsPost(String prompt) throws Exception {
-        URL u = new URL("https://text.pollinations.ai/openai");
-        HttpURLConnection c = openAiHttp(u);
-        c.setConnectTimeout(12000);
-        c.setReadTimeout(40000);
-        c.setRequestMethod("POST");
-        c.setDoOutput(true);
-        c.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-        c.setRequestProperty("Accept", "application/json, text/plain");
-        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.6.3");
-        JSONObject req = new JSONObject();
-        req.put("model", "openai");
-        JSONArray messages = new JSONArray();
-        messages.put(new JSONObject().put("role", "user").put("content", prompt));
-        req.put("messages", messages);
-        byte[] payload = req.toString().getBytes(StandardCharsets.UTF_8);
-        try (OutputStream os = c.getOutputStream()) {
-            os.write(payload);
-        }
-        int code = c.getResponseCode();
-        InputStream is = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
-        String resp = readStream(is);
-        if (code == 402 || code == 429) return null;
-        if (code < 200 || code >= 300) throw new Exception("LLM POST HTTP " + code);
-        if (resp == null || resp.isEmpty()) return null;
-        // JSON chat completion or plain text
-        String trim = resp.trim();
-        if (trim.startsWith("{")) {
-            JSONObject jo = new JSONObject(trim);
-            JSONArray choices = jo.optJSONArray("choices");
-            if (choices != null && choices.length() > 0) {
-                JSONObject msg = choices.getJSONObject(0).optJSONObject("message");
-                if (msg != null) return msg.optString("content", "").trim();
-            }
-            return null;
-        }
-        return trim;
-    }
-
     private static String cleanupLlm(String body) {
         if (body == null) return null;
         body = body.trim();
@@ -1326,19 +1337,18 @@ public class MainActivity extends AppCompatActivity {
         body = body.replace("\\(", "").replace("\\)", "").replace("\\[", "").replace("\\]", "");
         body = body.replaceAll("\\\\frac\\s*\\{([^}]*)\\}\\s*\\{([^}]*)\\}", "($1)/($2)");
         body = body.replace("\\times", "*").replace("\\cdot", "*").replace("\\ne", "!=");
-        if (body.length() > 900) body = body.substring(0, 900);
+        // Allow slightly longer school answers with formulas (watch MAX_ANSWER ~1800)
+        if (body.length() > 1200) body = body.substring(0, 1200);
         return body;
     }
 
     /** Wikipedia tuned for formulas/theorems — longer extract, skip bio pages. */
     private String askWikipediaFormula(String query) throws Exception {
         String q = query.trim();
-        String low = q.toLowerCase(Locale.ROOT);
+        String low = q.toLowerCase(new Locale("ru"));
         // Prefer "формулы Виета" over biography of François Viète
         if (low.contains("виет") && !low.contains("формул")) {
             q = "Формулы Виета";
-        } else if (low.contains("теорем") && !low.contains("формул")) {
-            // keep as-is; search usually finds the theorem page
         }
         String raw = askWikipediaSearchExtract("ru", q, 900, false);
         if (raw == null) raw = askWikipediaSearchExtract("en", q, 900, false);
@@ -1472,37 +1482,6 @@ public class MainActivity extends AppCompatActivity {
         return true;
     }
 
-    private String askOpenAi(String query, String key) throws Exception {
-        URL u = new URL("https://api.openai.com/v1/chat/completions");
-        HttpURLConnection c = openAiHttp(u);
-        c.setConnectTimeout(12000);
-        c.setReadTimeout(30000);
-        c.setRequestMethod("POST");
-        c.setDoOutput(true);
-        c.setRequestProperty("Authorization", "Bearer " + key);
-        c.setRequestProperty("Content-Type", "application/json");
-        JSONObject req = new JSONObject();
-        req.put("model", "gpt-4o-mini");
-        JSONArray messages = new JSONArray();
-        messages.put(new JSONObject().put("role", "system")
-                .put("content", "Отвечай кратко и ясно по-русски (1–4 предложения). Опечатки и "
-                        + "сокращения понимай молча. Для теорем/формул — суть без биографии. "
-                        + "Арифметика — только результат. Без markdown и списков."));
-        messages.put(new JSONObject().put("role", "user").put("content", query));
-        req.put("messages", messages);
-        byte[] payload = req.toString().getBytes(StandardCharsets.UTF_8);
-        try (OutputStream os = c.getOutputStream()) {
-            os.write(payload);
-        }
-        int code = c.getResponseCode();
-        InputStream is = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
-        String resp = readStream(is);
-        if (code < 200 || code >= 300) throw new Exception("OpenAI HTTP " + code);
-        JSONObject jo = new JSONObject(resp);
-        return jo.getJSONArray("choices").getJSONObject(0)
-                .getJSONObject("message").getString("content").trim();
-    }
-
     private String httpGet(String urlStr) throws Exception {
         return httpGetInternal(urlStr, true);
     }
@@ -1517,7 +1496,7 @@ public class MainActivity extends AppCompatActivity {
         c.setConnectTimeout(12000);
         c.setReadTimeout(18000);
         c.setInstanceFollowRedirects(true);
-        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.6.3 (Android; BLE)");
+        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.6.4 (Android; BLE)");
         c.setRequestProperty("Accept", "application/json");
         c.setRequestProperty("Accept-Language", "ru,en;q=0.8");
         int code = c.getResponseCode();
