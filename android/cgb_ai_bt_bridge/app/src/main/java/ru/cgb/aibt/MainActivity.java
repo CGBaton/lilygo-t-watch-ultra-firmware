@@ -849,11 +849,38 @@ public class MainActivity extends AppCompatActivity {
 
     private void handleQuestion(String query) {
         net.execute(() -> {
+            String answer = null;
+            Exception last = null;
+            // One retry — covers brief Wi‑Fi DNS blips after BLE reconnect.
+            for (int attempt = 1; attempt <= 2; attempt++) {
+                final int a = attempt;
+                try {
+                    ui.post(() -> setStatus(a == 1 ? "Спрашиваю AI…" : "Повтор AI…"));
+                    answer = askAi(query);
+                    if (!TextUtils.isEmpty(answer)) break;
+                    last = new Exception("пустой ответ");
+                } catch (Exception e) {
+                    last = e;
+                    final String em = e.getMessage();
+                    ui.post(() -> log("ask try" + a + ": " + em));
+                    try { Thread.sleep(700); } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+            }
             try {
-                String answer = askAi(query);
                 if (TextUtils.isEmpty(answer)) {
-                    sendLine("E:пустой ответ\n");
-                    ui.post(() -> setStatus("Статус: пустой ответ"));
+                    String msg = last != null && last.getMessage() != null
+                            ? last.getMessage() : "нет ответа";
+                    // Short clear RU for the watch face
+                    String watchErr = friendlyRuErr(msg);
+                    sendLine("E:" + sanitizeErr(watchErr) + "\n");
+                    ui.post(() -> {
+                        setStatus("Нет ответа");
+                        answerText.setText("Ошибка: " + msg);
+                        log("E: " + msg);
+                    });
                     return;
                 }
                 String safe = sanitizeForWatch(answer);
@@ -864,8 +891,8 @@ public class MainActivity extends AppCompatActivity {
                     log("A: " + truncate(safe, 200));
                 });
             } catch (Exception e) {
-                String msg = e.getMessage() != null ? e.getMessage() : "ошибка";
-                try { sendLine("E:" + sanitizeErr(msg) + "\n"); } catch (Exception ignored) {}
+                String msg = e.getMessage() != null ? e.getMessage() : "ошибка BLE";
+                try { sendLine("E:" + sanitizeErr(friendlyRuErr(msg)) + "\n"); } catch (Exception ignored) {}
                 ui.post(() -> {
                     setStatus("Ошибка AI");
                     answerText.setText("Ошибка: " + msg);
@@ -873,6 +900,21 @@ public class MainActivity extends AppCompatActivity {
                 });
             }
         });
+    }
+
+    /** Compact Russian errors for the watch (≤ ~80 chars). */
+    private static String friendlyRuErr(String raw) {
+        if (raw == null || raw.isEmpty()) return "нет ответа — проверьте интернет";
+        String s = raw.toLowerCase(Locale.ROOT);
+        if (s.contains("cellular") || s.contains("lte") || s.contains("internet")
+                || s.contains("unable to resolve") || s.contains("failed to connect")
+                || s.contains("timeout") || s.contains("enotfound") || s.contains("econn")) {
+            return "нет интернета на телефоне";
+        }
+        if (s.contains("модель не ответила")) return "модель не ответила — Wi‑Fi/LTE";
+        if (s.contains("нет ble") || s.contains("write")) return "сбой BLE — подождите";
+        String cut = raw.replace('\n', ' ').trim();
+        return cut.length() > 90 ? cut.substring(0, 90) : cut;
     }
 
     /** Strip BOM / combining accents / fancy punctuation — never NFKD (breaks Й/Ё). */
@@ -978,7 +1020,7 @@ public class MainActivity extends AppCompatActivity {
             }
         }
 
-        throw new Exception("модель не ответила — LTE/ключ API");
+        throw new Exception("модель не ответила — проверьте Wi‑Fi/LTE");
     }
 
     /** Trim / collapse spaces; keep Cyrillic typos as-is for fuzzy wiki. */
@@ -1228,7 +1270,7 @@ public class MainActivity extends AppCompatActivity {
         HttpURLConnection c = openAiHttp(u);
         c.setConnectTimeout(12000);
         c.setReadTimeout(40000);
-        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.6.2 (Android; BLE)");
+        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.6.3 (Android; BLE)");
         c.setRequestProperty("Accept", "text/plain");
         int code = c.getResponseCode();
         InputStream is = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
@@ -1247,7 +1289,7 @@ public class MainActivity extends AppCompatActivity {
         c.setDoOutput(true);
         c.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
         c.setRequestProperty("Accept", "application/json, text/plain");
-        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.6.2");
+        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.6.3");
         JSONObject req = new JSONObject();
         req.put("model", "openai");
         JSONArray messages = new JSONArray();
@@ -1381,7 +1423,13 @@ public class MainActivity extends AppCompatActivity {
         return null;
     }
 
-    /** Internet HTTPS: force cellular while SoftAP mode (watch Wi‑Fi has no upstream). */
+    /**
+     * Internet HTTPS for LLM/wiki.
+     * SoftAP AI is retired — SoftAP mode still forces cellular (Notes Wi‑Fi has no upstream).
+     * BLE AI must use the phone's normal internet (Wi‑Fi or LTE). Never force cellular for BLE:
+     * a half-bound LTE handle with no data made every ask fail instantly →
+     * "модель не ответила" on the watch.
+     */
     private HttpURLConnection openAiHttp(URL u) throws Exception {
         if (softApMode) {
             if (!ensureCellular(5000) || cellularNetwork == null) {
@@ -1389,8 +1437,39 @@ public class MainActivity extends AppCompatActivity {
             }
             return (HttpURLConnection) cellularNetwork.openConnection(u);
         }
-        if (cellularNetwork != null) return (HttpURLConnection) cellularNetwork.openConnection(u);
+        Network net = pickInternetNetwork();
+        if (net != null) return (HttpURLConnection) net.openConnection(u);
         return (HttpURLConnection) u.openConnection();
+    }
+
+    /** Prefer validated default/Wi‑Fi; fall back to any internet-capable network. */
+    @Nullable
+    private Network pickInternetNetwork() {
+        ConnectivityManager cm = cm();
+        if (cm == null) return null;
+        Network active = cm.getActiveNetwork();
+        if (networkUsableForHttps(active)) return active;
+        Network best = null;
+        for (Network n : cm.getAllNetworks()) {
+            if (!networkUsableForHttps(n)) continue;
+            NetworkCapabilities caps = cm.getNetworkCapabilities(n);
+            if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                return n;
+            }
+            if (best == null) best = n;
+        }
+        return best;
+    }
+
+    private boolean networkUsableForHttps(@Nullable Network n) {
+        if (n == null) return false;
+        ConnectivityManager cm = cm();
+        if (cm == null) return false;
+        NetworkCapabilities caps = cm.getNetworkCapabilities(n);
+        if (caps == null) return false;
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false;
+        // Prefer validated; still accept unvalidated internet (some OEMs lag VALIDATED).
+        return true;
     }
 
     private String askOpenAi(String query, String key) throws Exception {
@@ -1438,7 +1517,7 @@ public class MainActivity extends AppCompatActivity {
         c.setConnectTimeout(12000);
         c.setReadTimeout(18000);
         c.setInstanceFollowRedirects(true);
-        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.6.2 (Android; BLE)");
+        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.6.3 (Android; BLE)");
         c.setRequestProperty("Accept", "application/json");
         c.setRequestProperty("Accept-Language", "ru,en;q=0.8");
         int code = c.getResponseCode();

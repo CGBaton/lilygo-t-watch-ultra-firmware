@@ -76,13 +76,14 @@
             android:textSize="15sp"
             android:fontFamily="monospace" />
 
-        <Button
+        <androidx.appcompat.widget.AppCompatButton
             android:id="@+id/btnSoftAp"
             style="@style/CgbButton"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="14dp"
-            android:text="@string/softap" />
+            android:text="@string/softap"
+            android:textColor="@color/cgb_btn_label_on_fill" />
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -90,25 +91,27 @@
             android:layout_marginTop="10dp"
             android:orientation="horizontal">
 
-            <Button
+            <androidx.appcompat.widget.AppCompatButton
                 android:id="@+id/btnConnect"
                 style="@style/CgbButton.Outline"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="@string/connect" />
+                android:text="@string/connect"
+                android:textColor="@color/cgb_btn_label_on_outline" />
 
             <Space
                 android:layout_width="10dp"
                 android:layout_height="1dp" />
 
-            <Button
+            <androidx.appcompat.widget.AppCompatButton
                 android:id="@+id/btnDisconnect"
                 style="@style/CgbButton.Outline"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="@string/disconnect" />
+                android:text="@string/disconnect"
+                android:textColor="@color/cgb_btn_label_on_outline" />
         </LinearLayout>
 
         <EditText
@@ -126,13 +129,14 @@
             android:fontFamily="monospace"
             android:textSize="16sp" />
 
-        <Button
+        <androidx.appcompat.widget.AppCompatButton
             android:id="@+id/btnAsk"
             style="@style/CgbButton"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:text="@string/ask" />
+            android:text="@string/ask"
+            android:textColor="@color/cgb_btn_label_on_fill" />
 
         <TextView
             android:layout_width="wrap_content"
@@ -193,13 +197,14 @@
             android:fontFamily="monospace"
             android:textSize="13sp" />
 
-        <Button
+        <androidx.appcompat.widget.AppCompatButton
             android:id="@+id/btnSaveKey"
             style="@style/CgbButton.Outline"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:text="@string/save_key" />
+            android:text="@string/save_key"
+            android:textColor="@color/cgb_btn_label_on_outline" />
 
         <View
             android:layout_width="match_parent"

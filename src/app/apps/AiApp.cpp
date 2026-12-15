@@ -446,8 +446,42 @@ void AiApp::startAskBle(const char *query) {
     }
     if (!_bleConnected) {
         snprintf(_status, sizeof(_status), "BT WAIT");
+        // Keep prior answer; do not fake an instant "no reply".
         _dirty = true;
         return;
+    }
+
+    // After sleep/wake the phone may be GATT-connected before CCCD subscribe.
+    // Wait briefly for notify subscribers instead of failing instantly.
+    if (g_tx && g_tx->getSubscribedCount() == 0) {
+        snprintf(_status, sizeof(_status), "ЖДУ ТЕЛЕФОН...");
+        _dirty = true;
+        const uint32_t waitStart = millis();
+        while (g_tx && g_tx->getSubscribedCount() == 0 &&
+               static_cast<int32_t>(millis() - waitStart) < 3500) {
+            delay(50);
+            yield();
+            if (g_server) {
+                _bleConnected = (g_server->getConnectedCount() > 0);
+            }
+            if (!_bleConnected) break;
+        }
+        if (!_bleConnected) {
+            snprintf(_status, sizeof(_status), "BT WAIT");
+            _dirty = true;
+            return;
+        }
+        if (g_tx && g_tx->getSubscribedCount() == 0) {
+            snprintf(_status, sizeof(_status), "PHONE: NO NOTIFY");
+            snprintf(_answer, sizeof(_answer),
+                     "Телефон подключён, но не подписан. Откройте CGB AI и подождите BT OK.");
+            _answerLen = strlen(_answer);
+            _answerStarted = true;
+            strncpy(_source, "BLE", sizeof(_source) - 1);
+            _dirty = true;
+            Serial.println("[AI] ask aborted: no CCCD subscriber after wait");
+            return;
+        }
     }
 
     char line[MAX_QUERY + 8];
@@ -464,15 +498,27 @@ void AiApp::startAskBle(const char *query) {
     _dirty = true;
 
     if (!notifyTx(line)) {
-        _awaitingAnswer = false;
-        if (g_tx && g_tx->getSubscribedCount() == 0) {
-            snprintf(_status, sizeof(_status), "PHONE: NO NOTIFY");
-        } else {
-            snprintf(_status, sizeof(_status), "TX FAIL");
+        // Keep awaiting briefly — one soft retry after short settle (reconnect race).
+        delay(120);
+        yield();
+        if (!notifyTx(line)) {
+            _awaitingAnswer = false;
+            if (g_tx && g_tx->getSubscribedCount() == 0) {
+                snprintf(_status, sizeof(_status), "PHONE: NO NOTIFY");
+                snprintf(_answer, sizeof(_answer),
+                         "Не удалось отправить вопрос. Проверьте приложение CGB AI.");
+            } else {
+                snprintf(_status, sizeof(_status), "TX FAIL");
+                snprintf(_answer, sizeof(_answer),
+                         "Сбой BLE при отправке. Повторите через секунду.");
+            }
+            _answerLen = strlen(_answer);
+            _answerStarted = true;
+            strncpy(_source, "BLE", sizeof(_source) - 1);
+            _dirty = true;
+            Serial.println("[AI] notify Q failed after retry");
+            return;
         }
-        _dirty = true;
-        Serial.println("[AI] notify Q failed");
-        return;
     }
     Serial.printf("[AI] Q sent len=%u\n", static_cast<unsigned>(strlen(query)));
 }
@@ -505,8 +551,9 @@ void AiApp::handlePhoneLine(const char *line) {
         const char *payload = stripBom(line + 2);
         _answer[0] = '\0';
         _answerLen = 0;
-        utf8Append(_answer, _answerLen, sizeof(_answer), "ERR: ");
-        appendAnswerUtf8(payload[0] ? payload : "unknown");
+        // Clear RU error for the watch UI (was "ERR: модель не ответила…" looking instant).
+        utf8Append(_answer, _answerLen, sizeof(_answer), "ИИ: ");
+        appendAnswerUtf8(payload[0] ? payload : "нет ответа");
         strncpy(_source, "ERROR", sizeof(_source) - 1);
         _awaitingAnswer = false;
         _answerStarted = true;
@@ -579,11 +626,11 @@ void AiApp::pollIncoming() {
         }
     }
 
-    // Timeout waiting for answer
-    if (_awaitingAnswer && (millis() - _askStartedMs) > 45000) {
+    // Realistic wait for phone LLM (Wi‑Fi/LTE + wiki fallbacks). Not instant.
+    if (_awaitingAnswer && (millis() - _askStartedMs) > 90000) {
         _awaitingAnswer = false;
         snprintf(_answer, sizeof(_answer),
-                 "Нет ответа от телефона. Проверьте приложение CGB-AI-BT.");
+                 "Нет ответа от телефона за 90 с. Проверьте CGB AI и интернет.");
         _answerLen = strlen(_answer);
         strncpy(_source, "TIMEOUT", sizeof(_source) - 1);
         refreshBtStatus();
