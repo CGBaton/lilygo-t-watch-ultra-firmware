@@ -1228,7 +1228,7 @@ public class MainActivity extends AppCompatActivity {
         HttpURLConnection c = openAiHttp(u);
         c.setConnectTimeout(12000);
         c.setReadTimeout(40000);
-        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.6.1 (Android; BLE)");
+        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.6.2 (Android; BLE)");
         c.setRequestProperty("Accept", "text/plain");
         int code = c.getResponseCode();
         InputStream is = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
@@ -1247,7 +1247,7 @@ public class MainActivity extends AppCompatActivity {
         c.setDoOutput(true);
         c.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
         c.setRequestProperty("Accept", "application/json, text/plain");
-        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.6.1");
+        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.6.2");
         JSONObject req = new JSONObject();
         req.put("model", "openai");
         JSONArray messages = new JSONArray();
@@ -1438,7 +1438,7 @@ public class MainActivity extends AppCompatActivity {
         c.setConnectTimeout(12000);
         c.setReadTimeout(18000);
         c.setInstanceFollowRedirects(true);
-        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.6.1 (Android; BLE)");
+        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.6.2 (Android; BLE)");
         c.setRequestProperty("Accept", "application/json");
         c.setRequestProperty("Accept-Language", "ru,en;q=0.8");
         int code = c.getResponseCode();
