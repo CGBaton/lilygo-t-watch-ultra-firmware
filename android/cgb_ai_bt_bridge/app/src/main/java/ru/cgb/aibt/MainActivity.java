@@ -83,7 +83,8 @@ public class MainActivity extends AppCompatActivity {
     private static final String KEY_OPENAI = "openai_key";
     private static final String KEY_LAST_ADDR = "last_ble_addr";
     private static final int REQ_PERMS = 42;
-    private static final long RECONNECT_DELAY_MS = 1800;
+    /** Fast retry after watch sleep drops GATT — watch re-advertises on wake. */
+    private static final long RECONNECT_DELAY_MS = 900;
     /** Max UTF-8 bytes per BLE write (below default ATT). Never split mid-codepoint. */
     private static final int BLE_CHUNK_BYTES = 72;
     /** Max UTF-8 bytes of answer text per A: line (watch reassembles lines). */
@@ -1211,8 +1212,9 @@ public class MainActivity extends AppCompatActivity {
 
     /** Free text LLM via pollinations.ai (no API key). BLE AI path. */
     private String askPollinations(String query) throws Exception {
-        String prompt = "Ты школьный помощник. Ответь кратко по-русски (2–5 предложений). "
-                + "Исправь опечатки в вопросе сам, не комментируй их. Без markdown и списков. Вопрос: "
+        String prompt = "Ты помощник для часов. Ответь кратко и ясно по-русски (1–4 коротких предложения). "
+                + "Понимай опечатки и сокращения, исправляй молча. Не используй markdown, списки, латиницу "
+                + "без нужды. Если вопрос неясен — дай самый вероятный краткий ответ. Вопрос: "
                 + query;
         // Prefer OpenAI-compatible POST (more reliable than huge GET URLs with Cyrillic)
         try {
@@ -1226,7 +1228,7 @@ public class MainActivity extends AppCompatActivity {
         HttpURLConnection c = openAiHttp(u);
         c.setConnectTimeout(12000);
         c.setReadTimeout(40000);
-        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.6.0 (Android; BLE)");
+        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.6.1 (Android; BLE)");
         c.setRequestProperty("Accept", "text/plain");
         int code = c.getResponseCode();
         InputStream is = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
@@ -1245,7 +1247,7 @@ public class MainActivity extends AppCompatActivity {
         c.setDoOutput(true);
         c.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
         c.setRequestProperty("Accept", "application/json, text/plain");
-        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.6.0");
+        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.6.1");
         JSONObject req = new JSONObject();
         req.put("model", "openai");
         JSONArray messages = new JSONArray();
@@ -1404,9 +1406,9 @@ public class MainActivity extends AppCompatActivity {
         req.put("model", "gpt-4o-mini");
         JSONArray messages = new JSONArray();
         messages.put(new JSONObject().put("role", "system")
-                .put("content", "Отвечай кратко на русском для школьника. Короткие темы и опечатки ок — "
-                        + "угадай смысл. Для теорем/формул — формулировка без биографии. "
-                        + "Арифметика — только результат. Без markdown."));
+                .put("content", "Отвечай кратко и ясно по-русски (1–4 предложения). Опечатки и "
+                        + "сокращения понимай молча. Для теорем/формул — суть без биографии. "
+                        + "Арифметика — только результат. Без markdown и списков."));
         messages.put(new JSONObject().put("role", "user").put("content", query));
         req.put("messages", messages);
         byte[] payload = req.toString().getBytes(StandardCharsets.UTF_8);
@@ -1436,7 +1438,7 @@ public class MainActivity extends AppCompatActivity {
         c.setConnectTimeout(12000);
         c.setReadTimeout(18000);
         c.setInstanceFollowRedirects(true);
-        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.6.0 (Android; BLE)");
+        c.setRequestProperty("User-Agent", "CgbAiBtBridge/1.6.1 (Android; BLE)");
         c.setRequestProperty("Accept", "application/json");
         c.setRequestProperty("Accept-Language", "ru,en;q=0.8");
         int code = c.getResponseCode();

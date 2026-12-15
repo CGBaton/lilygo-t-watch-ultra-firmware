@@ -4,6 +4,7 @@
 #include "../hw/SdManager.h"
 
 #include <Arduino.h>
+#include <WiFi.h>
 #include <math.h>
 #include <stdio.h>
 
@@ -96,23 +97,89 @@ bool WatchUI::isSettingsSubScreen(Screen s) const {
 }
 
 void WatchUI::enterIdlePower() {
-    Serial.println("[PWR] enterIdlePower (display sleep)");
+    // Aggressive idle: stop every heavy radio/peripheral except RTC timekeeping.
+    // Deep sleep would wipe RAM (breaking AI chat resume) — stay in light idle
+    // with radios soft-stopped + CPU downclocked instead.
+    Serial.println("[PWR] enterIdlePower (radios + heavy work OFF, RTC kept)");
+    _chatSuspendedForSleep = false;
+    _espSuspendedForSleep = false;
+    _rfSuspendedForSleep = false;
+
     _aiApp.onDisplaySleep();
     _wifiApp.suspendForSleep();
-    if (_loraApp.isRadioActive() || _hw.isLoraPowered()) {
+
+    if (_screen == Screen::APP_CHAT) {
+        _chatApp.onExit(_hw);
+        _chatSuspendedForSleep = true;
+        Serial.println("[PWR] sleep: CHAT ESP-NOW stopped");
+    }
+    if (_screen == Screen::APP_ESP) {
+        _espApp.onExit(_hw, _themes);
+        _espSuspendedForSleep = true;
+        Serial.println("[PWR] sleep: ESP remote stopped");
+    }
+    if (_screen == Screen::APP_RFSCAN) {
+        _rfScanApp.onExit(_hw);
+        _rfSuspendedForSleep = true;
+    }
+    if (_loraApp.isRadioActive() || _hw.isLoraPowered() || _screen == Screen::APP_LORA) {
         _loraApp.onExit(_hw);
     }
-    // Drop SD rail + SPI driver while the panel sleeps (saves ALDO1 + avoids
-    // stale bus ownership when a radio app wakes next).
+
+    // Drop SD rail + SPI while panel sleeps (ALDO1 + bus ownership).
     SdManager::instance().releaseForRadio(_hw);
-    // NOTES portal / ESP torch already block auto-sleep while active.
-    // CHAT/ESP stop ESP-NOW on their own onExit.
-    _lastSleepBlePumpMs = 0;
+    // Belt-and-suspenders: force Wi-Fi controller fully off (STA/AP leftovers).
+    WiFi.persistent(false);
+    WiFi.disconnect(true, true);
+    WiFi.mode(WIFI_OFF);
+    _hw.setHapticStandby();
+
+    _savedCpuMhz = getCpuFrequencyMhz();
+    if (_savedCpuMhz > 80) {
+        setCpuFrequencyMhz(80);
+        Serial.printf("[PWR] CPU %u -> 80 MHz for sleep\n",
+                      static_cast<unsigned>(_savedCpuMhz));
+    }
 }
 
 void WatchUI::leaveIdlePower() {
-    Serial.println("[PWR] leaveIdlePower (display wake)");
+    Serial.println("[PWR] leaveIdlePower (restore CPU + radios as needed)");
+    if (_savedCpuMhz >= 80) {
+        setCpuFrequencyMhz(_savedCpuMhz);
+        Serial.printf("[PWR] CPU restored %u MHz\n",
+                      static_cast<unsigned>(_savedCpuMhz));
+        _savedCpuMhz = 0;
+    }
+
+    // BLE advertise so APK reconnects; AI chat text stays in RAM.
     _aiApp.onDisplayWake();
+
+    // Transparent app radio restore — user stays on the same screen/chat.
+    if (_chatSuspendedForSleep && _screen == Screen::APP_CHAT) {
+        SdManager::instance().releaseForRadio(_hw);
+        delay(40);
+        yield();
+        _chatApp.onEnter(_hw);
+        Serial.println("[PWR] wake: CHAT radio restored");
+    }
+    _chatSuspendedForSleep = false;
+
+    if (_espSuspendedForSleep && _screen == Screen::APP_ESP) {
+        SdManager::instance().releaseForRadio(_hw);
+        delay(30);
+        _espApp.onEnter(_hw, _themes);
+        Serial.println("[PWR] wake: ESP radio restored");
+    }
+    _espSuspendedForSleep = false;
+
+    if (_rfSuspendedForSleep && _screen == Screen::APP_RFSCAN) {
+        SdManager::instance().releaseForRadio(_hw);
+        _rfScanApp.onEnter(_hw);
+        Serial.println("[PWR] wake: RFSCAN restored");
+    }
+    _rfSuspendedForSleep = false;
+
+    _dirty = true;
 }
 
 void WatchUI::switchScreen(Screen next) {
@@ -226,18 +293,11 @@ void WatchUI::update() {
             }
         }
         // Pump BLE while awake even off AI UI (persist link across calc ↔ AI).
+        // While asleep BLE is soft-stopped — no radio pump (battery).
         if (_aiApp.bleRunning()) {
             if (_aiApp.update() && _screen == Screen::APP_AI) {
                 _dirty = true;
             }
-        }
-    } else if (_aiApp.bleRunning() && _aiApp.bleConnected()) {
-        // Sparse pump only while a phone link is kept during sleep (peer timeout).
-        const uint32_t now = millis();
-        if (_lastSleepBlePumpMs == 0 ||
-            static_cast<int32_t>(now - _lastSleepBlePumpMs) >= 500) {
-            _lastSleepBlePumpMs = now;
-            _aiApp.update();
         }
     }
 

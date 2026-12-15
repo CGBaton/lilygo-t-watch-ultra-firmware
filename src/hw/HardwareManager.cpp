@@ -532,8 +532,10 @@ void HardwareManager::update() {
     }
     _bootBtnPrev = btnState;
 
-    // 2.5s poll: enough for smooth %, avoids chasing SoftAP TX voltage dips every frame.
-    if (now - _lastBattPollMs >= 2500) {
+    // Awake: 2.5s (smooth %). Asleep: 30s — PMU I2C is not free, and the panel
+    // is off so UI does not need frequent gauge updates.
+    const uint32_t battPeriod = _screenAsleep ? 30000UL : 2500UL;
+    if (now - _lastBattPollMs >= battPeriod) {
         _lastBattPollMs = now;
         updateBatteryCache();
     }

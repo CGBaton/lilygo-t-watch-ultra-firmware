@@ -139,8 +139,34 @@ static void handleSerialCommand(const char *cmd) {
         g_ui.wifiApp().runWebSelfTest();
     } else if (strcmp(cmd, "AITEST") == 0) {
         g_ui.aiApp().runSelfTest();
+    } else if (strcmp(cmd, "AIBLE") == 0) {
+        // Start BLE advertise without opening AI UI (for SLEEP/WAKE resume checks).
+        Serial.println("[DIAG] AIBLE: starting BLE thin-client advertise");
+        g_ui.aiApp().onEnter(g_hw);
+        Serial.printf("[DIAG] AIBLE: ready=%d connected=%d\n",
+                      g_ui.aiApp().bleRunning() ? 1 : 0,
+                      g_ui.aiApp().bleConnected() ? 1 : 0);
+    } else if (strcmp(cmd, "SLEEP") == 0) {
+        // Same path as bottom-button / auto-timeout sleep → enterIdlePower radios off.
+        Serial.println("[DIAG] SLEEP: forcing display sleep (radios should soft-stop)");
+        if (!g_hw.isScreenAsleep()) {
+            g_hw.sleepScreen();
+        } else {
+            Serial.println("[DIAG] SLEEP: already asleep");
+        }
+    } else if (strcmp(cmd, "WAKE") == 0) {
+        Serial.println("[DIAG] WAKE: forcing display wake (BLE should re-advertise if needed)");
+        if (g_hw.isScreenAsleep()) {
+            g_hw.wakeScreen(g_themes.brightness());
+        } else {
+            Serial.println("[DIAG] WAKE: already awake");
+        }
+        Serial.printf("[DIAG] WAKE: AI bleReady=%d connected=%d wantResume=%d\n",
+                      g_ui.aiApp().bleRunning() ? 1 : 0,
+                      g_ui.aiApp().bleConnected() ? 1 : 0,
+                      g_ui.aiApp().wantsBleAfterWake() ? 1 : 0);
     } else if (cmd[0] != '\0') {
-        Serial.printf("[CMD] Unknown: %s (cmds: SETTIME, GETTIME, WIFISCAN, LORATEST, NOTESTEST, CHATTEST, ESPTEST, WEBTEST, AITEST)\n", cmd);
+        Serial.printf("[CMD] Unknown: %s (cmds: SETTIME, GETTIME, WIFISCAN, LORATEST, NOTESTEST, CHATTEST, ESPTEST, WEBTEST, AITEST, AIBLE, SLEEP, WAKE)\n", cmd);
     }
 }
 

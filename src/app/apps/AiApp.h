@@ -28,8 +28,8 @@ public:
     bool handleTouch(const TouchEvent &ev); // true = leave to APPS_GRID
     void render(Canvas &c, const ColorTheme &theme);
 
-    // Display sleep power policy: stop advertising; soft-stop if no GATT peer;
-    // keep an active phone link briefly, then soft-stop after idle timeout.
+    // Display sleep: soft-stop BLE immediately (no peer keep). Wake re-advertises
+    // so the phone APK can auto-reconnect without a manual tap.
     void onDisplaySleep();
     void onDisplayWake();
 
@@ -42,6 +42,7 @@ public:
     bool bleRunning() const { return _bleReady; }
     bool bleConnected() const { return _bleConnected; }
     bool allowAdvertise() const { return _bleReady && !_displayAsleep; }
+    bool wantsBleAfterWake() const { return _resumeBleOnWake; }
 
     void runSelfTest(); // offline only — never blocks
 
@@ -98,8 +99,7 @@ private:
     bool     _answerStarted = false;
     uint32_t _askStartedMs = 0;
     volatile bool _displayAsleep = false;
-    uint32_t _sleepPeerSinceMs = 0;
-    static constexpr uint32_t kSleepPeerTimeoutMs = 5UL * 60UL * 1000UL; // keep link ≤5 min while asleep
+    bool     _resumeBleOnWake = false; // BLE was up before sleep → advertise again on wake
 
     // RX line assembly (phone may fragment writes across BLE packets)
     static constexpr size_t RX_ACC_CAP = 1536;

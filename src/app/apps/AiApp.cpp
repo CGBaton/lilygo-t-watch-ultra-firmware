@@ -394,46 +394,35 @@ void AiApp::stopAllRadios() {
 }
 
 void AiApp::onDisplaySleep() {
+    // Button off + auto-timeout: radios must go fully quiet. Keeping a GATT peer
+    // while the panel is off was a major idle drain (~1 day battery).
     _displayAsleep = true;
-    _sleepPeerSinceMs = millis();
-
-    if (g_adv) {
-        g_adv->stop();
-    }
-
-    // Refresh connection count from stack if still up
-    if (_bleReady && g_server) {
-        _bleConnected = (g_server->getConnectedCount() > 0);
-    }
-
+    _resumeBleOnWake = _bleReady;
     if (!_bleReady) {
         Serial.println("[AI] display sleep: BLE already off");
         return;
     }
-
-    if (!_bleConnected) {
-        // No phone linked — soft-stop so advertising/radio do not idle-drain
-        Serial.println("[AI] display sleep: no peer → soft-stop BLE");
-        stopBle();
-        _displayAsleep = true; // stopBle clears flags; keep sleep latch
-        return;
-    }
-
-    // Peer connected: keep GATT link, advertising OFF, lower TX duty
-    if (NimBLEDevice::getInitialized()) {
-        NimBLEDevice::setPower(ESP_PWR_LVL_N12);
-    }
-    Serial.println("[AI] display sleep: peer kept, advertising OFF");
+    Serial.println("[AI] display sleep: soft-stop BLE (radio off until wake)");
+    stopBle();
+    _displayAsleep = true; // keep sleep latch (stopBle only touches BLE flags)
+    _resumeBleOnWake = true;
 }
 
 void AiApp::onDisplayWake() {
     _displayAsleep = false;
-    _sleepPeerSinceMs = 0;
-    if (_bleReady && NimBLEDevice::getInitialized()) {
+    if (!_resumeBleOnWake) {
+        Serial.println("[AI] display wake: no BLE session to restore");
+        return;
+    }
+    // Transparent resume: re-advertise so phone APK auto-reconnects (no manual tap).
+    // Chat text / UI screen state stay in RAM — only the radio link is rebuilt.
+    Serial.println("[AI] display wake: restore BLE advertise for APK reconnect");
+    if (NimBLEDevice::getInitialized()) {
         NimBLEDevice::setPower(ESP_PWR_LVL_P3);
     }
-    // Do not auto-advertise on wake — onEnter()/user BT chip restarts discoverability.
-    // If a peer is still linked, leave the connection alone for calc ↔ AI UX.
+    startBle();
+    refreshBtStatus();
+    _dirty = true;
     Serial.printf("[AI] display wake: bleReady=%d connected=%d\n",
                   _bleReady ? 1 : 0, _bleConnected ? 1 : 0);
 }
@@ -593,7 +582,8 @@ void AiApp::pollIncoming() {
     // Timeout waiting for answer
     if (_awaitingAnswer && (millis() - _askStartedMs) > 45000) {
         _awaitingAnswer = false;
-        snprintf(_answer, sizeof(_answer), "Timeout: phone did not reply. Check companion app.");
+        snprintf(_answer, sizeof(_answer),
+                 "Нет ответа от телефона. Проверьте приложение CGB-AI-BT.");
         _answerLen = strlen(_answer);
         strncpy(_source, "TIMEOUT", sizeof(_source) - 1);
         refreshBtStatus();
@@ -603,26 +593,7 @@ void AiApp::pollIncoming() {
 
 bool AiApp::update() {
     pollIncoming();
-
-    // While display is asleep with a kept peer: soft-stop after idle timeout,
-    // or immediately if the phone already dropped.
-    if (_displayAsleep && _bleReady) {
-        if (_bleReady && g_server) {
-            _bleConnected = (g_server->getConnectedCount() > 0);
-        }
-        if (!_bleConnected) {
-            Serial.println("[AI] sleep: peer gone → soft-stop BLE");
-            stopBle();
-            _displayAsleep = true;
-        } else if (_sleepPeerSinceMs != 0 &&
-                   static_cast<int32_t>(millis() - _sleepPeerSinceMs) >=
-                       static_cast<int32_t>(kSleepPeerTimeoutMs)) {
-            Serial.println("[AI] sleep: peer idle timeout → soft-stop BLE");
-            stopBle();
-            _displayAsleep = true;
-        }
-    }
-
+    // Sleep path no longer keeps a GATT peer — BLE is soft-stopped in onDisplaySleep().
     bool d = _dirty || _awaitingAnswer;
     _dirty = false;
     return d;
