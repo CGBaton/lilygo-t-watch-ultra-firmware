@@ -7,7 +7,8 @@
     <color name="cgb_panel">#FF0A0A0A</color>
     <color name="cgb_ok">#FFFFFFFF</color>
     <color name="cgb_warn">#FFB0B0B0</color>
-    <color name="cgb_err">#FFFFFFFF</color>
+    <color name="cgb_err">#FFFF5555</color>
+    <color name="cgb_ok_green">#FF44FF88</color>
     <!-- Explicit button label colors (never rely on Material onPrimary tint). -->
     <color name="cgb_btn_label_on_fill">#FF000000</color>
     <color name="cgb_btn_label_on_outline">#FFFFFFFF</color>

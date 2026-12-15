@@ -1,19 +1,30 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">CGB AI</string>
-    <string name="subtitle">Часы ↔ BLE · Chrome «Режим ИИ» · без SoftAP</string>
+    <string name="a11y_service_label">CGB AI</string>
+    <string name="subtitle">Часы ↔ BLE · авто-ответ из Chrome · без SoftAP</string>
     <string name="connect">Подключить</string>
     <string name="disconnect">Стоп</string>
     <string name="softap">Wi‑Fi SoftAP</string>
     <string name="ask">Спросить</string>
     <string name="status_idle">Ожидание</string>
-    <string name="answer_placeholder">Ответ Chrome «Режим ИИ» появится здесь и уйдёт на часы</string>
-    <string name="hint_api">Вопрос с часов открывает Chrome «Режим ИИ». Статус: жду ответ Chrome → ответ пойман → отправка на часы. Включите доступ CGB AI. Если авто-чтение мимо — долгое нажатие на ответ → Копировать.</string>
-    <string name="save_key">Открыть доступ</string>
-    <string name="api_hint">не нужен — используйте Chrome ИИ</string>
+    <string name="answer_placeholder">При включённой службе CGB AI ответ скопируется сам и уйдёт на часы</string>
+    <string name="hint_steps">Главный путь — авто-копирование:\n1) Кнопка «Открыть спец. возможности»\n2) Специальные возможности → Установленные приложения\n3) Найдите службу «CGB AI» → включите\n4) Разрешите доступ\n\nЗапасной путь: в Chrome скопируйте ответ → «Отправить ответ на часы».</string>
+    <string name="hint_api">@string/hint_steps</string>
+    <string name="save_key">Открыть спец. возможности</string>
+    <string name="api_hint">не нужен</string>
     <string name="ask_hint">тест вопроса</string>
-    <string name="a11y_desc">CGB AI читает ответ Google Chrome «Режим ИИ» на экране и отправляет его на часы по Bluetooth. Без SoftAP.</string>
-    <string name="chrome_ai_title">CHROME ИИ</string>
-    <string name="btn_a11y">Включить доступ Chrome ИИ</string>
-    <string name="btn_test_chrome">Тест Chrome ИИ</string>
+    <string name="a11y_desc">CGB AI сам читает и копирует ответ Chrome «Режим ИИ» с экрана и отправляет его на часы по Bluetooth.</string>
+    <string name="chrome_ai_title">ОТВЕТ НА ЧАСЫ</string>
+    <string name="btn_a11y">Открыть спец. возможности</string>
+    <string name="btn_send_clip">Отправить ответ на часы</string>
+    <string name="btn_overlay">Кнопка поверх окон</string>
+    <string name="btn_test_chrome">Тест Chrome</string>
+    <string name="a11y_off_banner">ВЫКЛ: авто-копирование не работает.\nНастройки → Специальные возможности → Установленные приложения → CGB AI → Вкл.</string>
+    <string name="a11y_on_banner">ВКЛ: CGB AI сам скопирует ответ Chrome и отправит на часы. Кнопка ниже — запасной путь.</string>
+    <string name="notif_channel">Ответ на часы</string>
+    <string name="notif_title">CGB AI ждёт ответ</string>
+    <string name="notif_text">Авто-копирование… Если мимо — скопируйте и нажмите «Отправить»</string>
+    <string name="notif_action">Отправить ответ на часы</string>
+    <string name="overlay_label">НА ЧАСЫ</string>
 </resources>

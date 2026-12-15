@@ -36,6 +36,7 @@ import android.os.Looper;
 import android.os.ParcelUuid;
 import android.provider.Settings;
 import android.text.TextUtils;
+import android.view.View;
 import android.view.accessibility.AccessibilityManager;
 import android.widget.Button;
 import android.widget.EditText;
@@ -78,6 +79,8 @@ import java.util.regex.Pattern;
  */
 public class MainActivity extends AppCompatActivity {
 
+    public static final String ACTION_SEND_CLIP = "ru.cgb.aibt.SEND_CLIP_TO_WATCH";
+
     public static final UUID NUS_SERVICE = UUID.fromString("6E400001-B5A3-F393-E0A9-E50E24DCCA9E");
     public static final UUID NUS_TX = UUID.fromString("6E400003-B5A3-F393-E0A9-E50E24DCCA9E");
     public static final UUID NUS_RX = UUID.fromString("6E400002-B5A3-F393-E0A9-E50E24DCCA9E");
@@ -89,6 +92,8 @@ public class MainActivity extends AppCompatActivity {
     private static final String PREFS = "cgb_ai_bt";
     private static final String KEY_LAST_ADDR = "last_ble_addr";
     private static final int REQ_PERMS = 42;
+    private static final int REQ_NOTIF = 43;
+    private static final int REQ_OVERLAY = 44;
     /** Fast retry after watch sleep drops GATT — watch re-advertises on wake. */
     private static final long RECONNECT_DELAY_MS = 900;
     /** Max UTF-8 bytes per BLE write (below default ATT). Never split mid-codepoint. */
@@ -109,6 +114,8 @@ public class MainActivity extends AppCompatActivity {
     private TextView answerText;
     private TextView logText;
     private TextView a11yStatusText;
+    private TextView a11yBannerText;
+    private TextView debugText;
     private EditText apiKeyEdit;
     private EditText askEdit;
     private Button btnConnect;
@@ -120,6 +127,16 @@ public class MainActivity extends AppCompatActivity {
     private boolean clipListening;
     private String clipWaitQuery = "";
     private String lastSeenClip = "";
+    private int lastClipLen;
+    private String lastBleSend = "—";
+    private final Runnable debugPollRunnable = new Runnable() {
+        @Override
+        public void run() {
+            refreshDebugLine();
+            peekClipboardLen();
+            ui.postDelayed(this, 1000);
+        }
+    };
     private final Runnable clipPollRunnable = new Runnable() {
         @Override
         public void run() {
@@ -178,12 +195,17 @@ public class MainActivity extends AppCompatActivity {
         answerText = findViewById(R.id.answerText);
         logText = findViewById(R.id.logText);
         a11yStatusText = findViewById(R.id.a11yStatusText);
+        a11yBannerText = findViewById(R.id.a11yBannerText);
+        debugText = findViewById(R.id.debugText);
         apiKeyEdit = findViewById(R.id.apiKeyEdit);
         askEdit = findViewById(R.id.askEdit);
         btnConnect = findViewById(R.id.btnConnect);
         btnDisconnect = findViewById(R.id.btnDisconnect);
         btnSoftAp = findViewById(R.id.btnSoftAp);
         btnAsk = findViewById(R.id.btnAsk);
+        Button btnOpenA11y = findViewById(R.id.btnOpenA11y);
+        Button btnSendClip = findViewById(R.id.btnSendClip);
+        Button btnOverlay = findViewById(R.id.btnOverlay);
         Button btnSaveKey = findViewById(R.id.btnSaveKey);
 
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
@@ -203,23 +225,36 @@ public class MainActivity extends AppCompatActivity {
             disconnectAll();
         });
         btnAsk.setOnClickListener(v -> askFromPhoneUi());
-        btnSaveKey.setOnClickListener(v -> {
-            try {
-                startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
-                toast("Включите службу CGB AI");
-                log("Открыты настройки спец. возможностей");
-            } catch (Exception e) {
-                toast("Откройте Настройки → Специальные возможности → CGB AI");
-            }
-        });
+        View.OnClickListener openA11y = v -> openAccessibilitySettings();
+        if (btnOpenA11y != null) btnOpenA11y.setOnClickListener(openA11y);
+        if (btnSaveKey != null) btnSaveKey.setOnClickListener(openA11y);
+        if (btnSendClip != null) {
+            btnSendClip.setOnClickListener(v -> sendClipboardToWatch("кнопка"));
+        }
+        if (btnOverlay != null) {
+            btnOverlay.setOnClickListener(v -> requestOverlayAndStartBridge());
+        }
 
         setStatus("Ожидание");
-        log("Chrome ИИ: вопрос → google.com/search?udm=50 → ответ на часы. SoftAP не для AI.");
+        log("1) Включите службу CGB AI в спец. возможностях");
+        log("2) Или: копировать ответ в Chrome → «Отправить ответ на часы»");
+        log("SoftAP не для AI.");
+        ensureNotificationPermission();
         refreshA11yStatus();
+        refreshDebugLine();
+        ui.post(debugPollRunnable);
         bindCellularForAi();
+        handleSendClipIntent(getIntent());
         ui.postDelayed(() -> {
             if (userWantsBleLink && !connected) startConnectFlow();
         }, 600);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleSendClipIntent(intent);
     }
 
     @Override
@@ -227,12 +262,16 @@ public class MainActivity extends AppCompatActivity {
         super.onResume();
         sActive = this;
         refreshA11yStatus();
+        refreshDebugLine();
+        peekClipboardLen();
     }
 
     @Override
     protected void onDestroy() {
         if (sActive == this) sActive = null;
+        ui.removeCallbacks(debugPollRunnable);
         stopClipListen();
+        try { ClipBridgeService.stop(this); } catch (Exception ignored) {}
         ChromeAiAccessibilityService.endCapture();
         disconnectAll();
         ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
@@ -244,22 +283,210 @@ public class MainActivity extends AppCompatActivity {
         super.onDestroy();
     }
 
-    private void refreshA11yStatus() {
-        boolean on = isOurA11yEnabled();
-        if (a11yStatusText != null) {
-            a11yStatusText.setText(on
-                    ? "Доступ Chrome ИИ: ВКЛ"
-                    : "Доступ Chrome ИИ: ВЫКЛ — нажмите кнопку ниже");
+    private void handleSendClipIntent(@Nullable Intent intent) {
+        if (intent == null) return;
+        if (!ACTION_SEND_CLIP.equals(intent.getAction())) return;
+        // App is now foreground — clipboard readable on Android 10+.
+        ui.postDelayed(() -> sendClipboardToWatch("уведомление/оверлей"), 250);
+    }
+
+    private void openAccessibilitySettings() {
+        log("Открываю: Настройки → Специальные возможности");
+        toast("Найдите «CGB AI» и включите");
+        try {
+            Intent i = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Exception e) {
+            try {
+                startActivity(new Intent(Settings.ACTION_SETTINGS));
+            } catch (Exception e2) {
+                toast("Откройте вручную: Настройки → Специальные возможности → CGB AI");
+            }
+        }
+        setStatus("Включите CGB AI в списке служб, затем вернитесь");
+    }
+
+    private void ensureNotificationPermission() {
+        if (Build.VERSION.SDK_INT < 33) return;
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        ActivityCompat.requestPermissions(
+                this, new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
+    }
+
+    private void requestOverlayAndStartBridge() {
+        if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(this)) {
+            toast("Разрешите показ поверх других окон");
+            try {
+                Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:" + getPackageName()));
+                startActivityForResult(i, REQ_OVERLAY);
+            } catch (Exception e) {
+                toast("Настройки → Приложения → CGB AI → поверх других окон");
+            }
+            return;
+        }
+        ClipBridgeService.start(this);
+        toast("Кнопка «НА ЧАСЫ» поверх окон");
+        log("оверлей: показан");
+        refreshDebugLine();
+    }
+
+    /**
+     * Primary reliable path: read clipboard now (app focused) and forward to watch.
+     */
+    private void sendClipboardToWatch(String via) {
+        peekClipboardLen();
+        String text = readClipboardTextNow();
+        if (TextUtils.isEmpty(text) || text.length() < 8) {
+            setStatus("ошибка: буфер пуст — скопируйте ответ в Chrome");
+            lastBleSend = "нет текста";
+            refreshDebugLine();
+            toast("Сначала скопируйте ответ в Chrome");
+            log("отправка (" + via + "): буфер пуст");
+            return;
+        }
+        final String body = text.trim();
+        lastClipLen = body.length();
+        lastSeenClip = body;
+        answerText.setText(body);
+        setStatus("ответ пойман");
+        log("буфер (" + via + "): " + truncate(body, 120));
+
+        // Unblock waiting askChromeAiMode if any.
+        deliverChromeAiAnswer(body, "clipboard-" + via);
+
+        if (!connected || !notifyReady) {
+            lastBleSend = "нет BLE";
+            setStatus("ответ пойман · нет BLE — подключите часы");
+            refreshDebugLine();
+            toast("Ответ в приложении. Подключите BLE для часов.");
+            return;
+        }
+
+        setStatus("отправка на часы");
+        net.execute(() -> {
+            try {
+                String safe = sanitizeForWatch(body);
+                sendAnswerChunks(safe);
+                lastBleSend = "OK " + safe.length() + " симв.";
+                ui.post(() -> {
+                    setStatus("ответ на часы OK");
+                    answerText.setText(safe);
+                    log("A: " + truncate(safe, 200));
+                    refreshDebugLine();
+                    toast("Отправлено на часы");
+                });
+                try { ClipBridgeService.stop(this); } catch (Exception ignored) {}
+            } catch (Exception e) {
+                lastBleSend = "ERR " + truncate(e.getMessage(), 40);
+                ui.post(() -> {
+                    setStatus("ошибка: не отправлено — " + truncate(e.getMessage(), 64));
+                    log("BLE send: " + e.getMessage());
+                    refreshDebugLine();
+                });
+            }
+        });
+    }
+
+    @Nullable
+    private String readClipboardTextNow() {
+        if (clipboard == null) return null;
+        try {
+            if (!clipboard.hasPrimaryClip()) return null;
+            ClipData data = clipboard.getPrimaryClip();
+            if (data == null || data.getItemCount() < 1) return null;
+            CharSequence cs = data.getItemAt(0).coerceToText(this);
+            return cs != null ? cs.toString().trim() : null;
+        } catch (SecurityException se) {
+            log("clipboard denied — откройте приложение и нажмите снова");
+            return null;
+        } catch (Exception e) {
+            log("clipboard: " + e.getMessage());
+            return null;
         }
     }
 
+    private void peekClipboardLen() {
+        try {
+            String t = readClipboardTextNow();
+            lastClipLen = t != null ? t.length() : 0;
+        } catch (Exception ignored) {
+            // leave previous
+        }
+    }
+
+    private void refreshA11yStatus() {
+        boolean on = isOurA11yEnabled();
+        if (a11yBannerText != null) {
+            if (on) {
+                a11yBannerText.setText(R.string.a11y_on_banner);
+                a11yBannerText.setBackgroundResource(R.drawable.bg_banner_on);
+                a11yBannerText.setTextColor(getResources().getColor(R.color.cgb_ok_green, getTheme()));
+            } else {
+                a11yBannerText.setText(R.string.a11y_off_banner);
+                a11yBannerText.setBackgroundResource(R.drawable.bg_banner_off);
+                a11yBannerText.setTextColor(getResources().getColor(R.color.cgb_err, getTheme()));
+            }
+        }
+        if (a11yStatusText != null) {
+            a11yStatusText.setText(on ? "CGB AI: ВКЛ" : "CGB AI: ВЫКЛ");
+        }
+        refreshDebugLine();
+    }
+
+    private void refreshDebugLine() {
+        if (debugText == null) return;
+        boolean a11y = isOurA11yEnabled();
+        boolean alive = ChromeAiAccessibilityService.isServiceAlive();
+        boolean overlay = Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(this);
+        String line = "a11y=" + (a11y ? "ON" : "OFF")
+                + (alive ? "+live" : "")
+                + "  clip=" + lastClipLen
+                + "  ble=" + (connected ? (notifyReady ? "ready" : "gatt") : "off")
+                + "  send=" + lastBleSend
+                + "  overlay=" + (overlay ? "ok" : "need");
+        debugText.setText(line);
+    }
+
     private boolean isOurA11yEnabled() {
+        // 1) Secure setting component list
+        String enabled = Settings.Secure.getString(
+                getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+        if (enabled != null) {
+            String full = getPackageName() + "/" + ChromeAiAccessibilityService.class.getName();
+            String shortForm = getPackageName() + "/." + ChromeAiAccessibilityService.class.getSimpleName();
+            if (enabled.contains(full)
+                    || enabled.contains(shortForm)
+                    || enabled.contains(ChromeAiAccessibilityService.class.getName())) {
+                return true;
+            }
+        }
+        // 2) AccessibilityManager enabled services
         AccessibilityManager am =
                 (AccessibilityManager) getSystemService(Context.ACCESSIBILITY_SERVICE);
         if (am == null) return false;
-        String enabled = Settings.Secure.getString(
-                getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-        return enabled != null && enabled.contains(ChromeAiAccessibilityService.class.getName());
+        try {
+            List<android.accessibilityservice.AccessibilityServiceInfo> list =
+                    am.getEnabledAccessibilityServiceList(
+                            android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_ALL_MASK);
+            if (list == null) return false;
+            for (android.accessibilityservice.AccessibilityServiceInfo info : list) {
+                if (info == null || info.getResolveInfo() == null
+                        || info.getResolveInfo().serviceInfo == null) continue;
+                String name = info.getResolveInfo().serviceInfo.name;
+                String pkg = info.getResolveInfo().serviceInfo.packageName;
+                if (ChromeAiAccessibilityService.class.getName().equals(name)
+                        && getPackageName().equals(pkg)) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
     }
 
     /** Called from {@link ChromeAiAccessibilityService}. */
@@ -724,6 +951,24 @@ public class MainActivity extends AppCompatActivity {
             for (int r : grantResults) if (r != PackageManager.PERMISSION_GRANTED) ok = false;
             if (ok) startConnectFlow();
             else setStatus("Статус: нет разрешений");
+        } else if (requestCode == REQ_NOTIF) {
+            log(grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED
+                    ? "уведомления: OK"
+                    : "уведомления: отказано — используйте кнопку в приложении");
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, @Nullable Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_OVERLAY) {
+            if (Build.VERSION.SDK_INT >= 23 && Settings.canDrawOverlays(this)) {
+                ClipBridgeService.start(this);
+                toast("Кнопка «НА ЧАСЫ» поверх окон");
+            } else {
+                toast("Оверлей не выдан — используйте уведомление или кнопку в приложении");
+            }
+            refreshDebugLine();
         }
     }
 
@@ -1113,8 +1358,15 @@ public class MainActivity extends AppCompatActivity {
         lastSeenClip = "";
         startClipListen();
         ChromeAiAccessibilityService.beginCapture(query);
-
-        ui.post(() -> openChromeAiModeUrl(query));
+        ui.post(() -> {
+            try {
+                ClipBridgeService.start(MainActivity.this);
+                log("уведомление: «Отправить ответ на часы»");
+            } catch (Exception e) {
+                log("notif: " + e.getMessage());
+            }
+            openChromeAiModeUrl(query);
+        });
 
         // Mid-wait progress + late clipboard/a11y best-candidate rescue.
         long deadline = System.currentTimeMillis() + CHROME_AI_WAIT_MS;
@@ -1134,6 +1386,7 @@ public class MainActivity extends AppCompatActivity {
         }
         stopClipListen();
         ChromeAiAccessibilityService.endCapture();
+        try { ClipBridgeService.stop(this); } catch (Exception ignored) {}
 
         String ans = sChromeAnswer;
         if (TextUtils.isEmpty(ans)) {
@@ -1222,11 +1475,13 @@ public class MainActivity extends AppCompatActivity {
                 }
             }
             lastSeenClip = text;
+            lastClipLen = text.length();
             log("буфер (" + reason + "): " + truncate(text, 80));
+            refreshDebugLine();
             deliverChromeAiAnswer(text, "clipboard");
         } catch (SecurityException se) {
-            // Android 10+ may block background clipboard reads — change listener still helps.
-            log("clipboard denied — скопируйте ответ ещё раз или включите CGB AI");
+            // Android 10+ may block background clipboard reads — use «Отправить ответ на часы».
+            log("clipboard denied — вернитесь в CGB AI и нажмите «Отправить ответ на часы»");
         } catch (Exception e) {
             log("clipboard: " + e.getMessage());
         }
@@ -1684,6 +1939,8 @@ public class MainActivity extends AppCompatActivity {
             sendLine("A:" + part + "\n");
             off += n;
         }
+        lastBleSend = "OK " + answer.length() + " симв.";
+        ui.post(this::refreshDebugLine);
     }
 
     /** Largest length ≤ maxLen starting at off that ends on a UTF-8 codepoint boundary. */

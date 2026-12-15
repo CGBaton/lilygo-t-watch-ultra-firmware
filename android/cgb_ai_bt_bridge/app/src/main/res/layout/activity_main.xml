@@ -12,12 +12,11 @@
         android:padding="20dp"
         android:paddingBottom="36dp">
 
-        <!-- Geometric HUD corners -->
         <FrameLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:paddingTop="8dp"
-            android:paddingBottom="16dp">
+            android:paddingBottom="12dp">
 
             <ImageView
                 android:layout_width="154dp"
@@ -31,28 +30,92 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:gravity="center"
-            android:text="AI BRIDGE"
+            android:text="CGB AI"
             android:textAllCaps="true"
             android:textColor="@color/cgb_fg"
-            android:textSize="12sp"
-            android:letterSpacing="0.35"
+            android:textSize="14sp"
+            android:letterSpacing="0.25"
             android:fontFamily="monospace" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
+            android:layout_marginTop="4dp"
             android:gravity="center"
             android:text="@string/subtitle"
             android:textColor="@color/cgb_dim"
-            android:textSize="12sp"
+            android:textSize="11sp"
             android:fontFamily="monospace" />
+
+        <!-- Critical: a11y banner + steps at TOP -->
+        <TextView
+            android:id="@+id/a11yBannerText"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:background="@drawable/bg_banner_off"
+            android:text="@string/a11y_off_banner"
+            android:textColor="@color/cgb_err"
+            android:textSize="13sp"
+            android:lineSpacingExtra="2dp"
+            android:fontFamily="monospace" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="@string/hint_steps"
+            android:textColor="@color/cgb_dim"
+            android:textSize="12sp"
+            android:lineSpacingExtra="2dp"
+            android:fontFamily="monospace" />
+
+        <androidx.appcompat.widget.AppCompatButton
+            android:id="@+id/btnOpenA11y"
+            style="@style/CgbButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="@string/btn_a11y"
+            android:textColor="@color/cgb_btn_label_on_fill" />
+
+        <!-- Primary reliable path -->
+        <androidx.appcompat.widget.AppCompatButton
+            android:id="@+id/btnSendClip"
+            style="@style/CgbButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="@string/btn_send_clip"
+            android:textColor="@color/cgb_btn_label_on_fill" />
+
+        <androidx.appcompat.widget.AppCompatButton
+            android:id="@+id/btnOverlay"
+            style="@style/CgbButton.Outline"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="@string/btn_overlay"
+            android:textColor="@color/cgb_btn_label_on_outline" />
+
+        <TextView
+            android:id="@+id/debugText"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:background="@drawable/bg_panel"
+            android:padding="12dp"
+            android:text="debug…"
+            android:textColor="@color/cgb_dim"
+            android:textSize="11sp"
+            android:fontFamily="monospace"
+            android:textIsSelectable="true" />
 
         <View
             android:layout_width="match_parent"
             android:layout_height="1dp"
             android:layout_marginTop="18dp"
-            android:layout_marginBottom="18dp"
+            android:layout_marginBottom="14dp"
             android:background="@color/cgb_line" />
 
         <TextView
@@ -82,6 +145,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="14dp"
+            android:visibility="gone"
             android:text="@string/softap"
             android:textColor="@color/cgb_btn_label_on_fill" />
 
@@ -163,38 +227,13 @@
             android:fontFamily="monospace"
             android:textIsSelectable="true" />
 
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="22dp"
-            android:text="@string/chrome_ai_title"
-            android:textColor="@color/cgb_dim"
-            android:textSize="11sp"
-            android:letterSpacing="0.2"
-            android:fontFamily="monospace" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:text="@string/hint_api"
-            android:textColor="@color/cgb_dim"
-            android:textSize="11sp"
-            android:fontFamily="monospace" />
-
+        <!-- Legacy ids kept for code compatibility (hidden). -->
         <TextView
             android:id="@+id/a11yStatusText"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:background="@drawable/bg_panel"
-            android:padding="14dp"
-            android:text="Доступ: выкл"
-            android:textColor="@color/cgb_fg"
-            android:textSize="13sp"
-            android:fontFamily="monospace" />
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            android:visibility="gone" />
 
-        <!-- Kept hidden for layout id stability; Gemini key UI removed. -->
         <EditText
             android:id="@+id/apiKeyEdit"
             android:layout_width="0dp"
@@ -205,11 +244,10 @@
         <androidx.appcompat.widget.AppCompatButton
             android:id="@+id/btnSaveKey"
             style="@style/CgbButton"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:text="@string/btn_a11y"
-            android:textColor="@color/cgb_btn_label_on_fill" />
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            android:visibility="gone"
+            android:text="@string/btn_a11y" />
 
         <View
             android:layout_width="match_parent"

@@ -6,6 +6,7 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.TextUtils;
@@ -13,6 +14,9 @@ import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 
+import androidx.annotation.Nullable;
+
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -21,18 +25,18 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Reads Chrome / Google AI Mode (udm=50) on-screen text and clipboard,
- * then forwards the answer to {@link MainActivity} for BLE.
+ * PRIMARY path: when Chrome AI Mode finishes answering, extract text from the
+ * accessibility tree, auto-copy it to the clipboard, and deliver to
+ * {@link MainActivity} for BLE A: — no user long-press required.
  *
- * Chrome WebView often splits answers into many short nodes — we join all
- * non-junk text, wait for streaming to settle, then emit once.
+ * Manual «Отправить ответ на часы» remains a backup.
  */
 public class ChromeAiAccessibilityService extends AccessibilityService {
 
-    private static final long POLL_MS = 450;
-    private static final long STABLE_MS = 2800;
-    private static final int MIN_ANSWER_LEN = 28;
-    private static final int MIN_EMIT_LEN = 36;
+    private static final long POLL_MS = 400;
+    private static final long STABLE_MS = 2200;
+    private static final int MIN_ANSWER_LEN = 24;
+    private static final int MIN_EMIT_LEN = 32;
 
     private static final AtomicBoolean capturing = new AtomicBoolean(false);
     private static final AtomicBoolean delivered = new AtomicBoolean(false);
@@ -50,6 +54,7 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         public void run() {
             if (!capturing.get() || delivered.get()) return;
             scanAllWindows("poll");
+            tryClickCopyControls();
             pollClipboard();
             tryEmitIfStable();
             if (capturing.get() && !delivered.get()) {
@@ -70,9 +75,9 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         ChromeAiAccessibilityService svc = sInstance;
         if (svc != null) {
             svc.pollHandler.removeCallbacks(svc.pollRunnable);
-            svc.pollHandler.postDelayed(svc.pollRunnable, 700);
+            svc.pollHandler.postDelayed(svc.pollRunnable, 600);
         }
-        MainActivity.onChromeCaptureProgress("жду ответ Chrome");
+        MainActivity.onChromeCaptureProgress("жду ответ Chrome (авто-копирование)");
     }
 
     public static void endCapture() {
@@ -88,6 +93,10 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         return capturing.get();
     }
 
+    public static boolean isServiceAlive() {
+        return sInstance != null;
+    }
+
     /** Best joined answer seen so far (may still be streaming). */
     public static String getBestCandidate() {
         return bestCandidate != null ? bestCandidate : "";
@@ -101,9 +110,12 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
             info.eventTypes = AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
                     | AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
                     | AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
-                    | AccessibilityEvent.TYPE_VIEW_SCROLLED;
+                    | AccessibilityEvent.TYPE_VIEW_SCROLLED
+                    | AccessibilityEvent.TYPE_VIEW_CLICKED;
             info.feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC;
-            info.notificationTimeout = 100;
+            info.notificationTimeout = 80;
+            // Do NOT restrict packageNames — AI Mode may live in Chrome or Google app.
+            info.packageNames = null;
             info.flags |= AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
                     | AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
                     | AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS;
@@ -127,7 +139,6 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         if (pkgCs != null) {
             String pkg = pkgCs.toString();
             if (!isGoogleUiPackage(pkg) && !pkg.contains("webview")) {
-                // Still scan active window — some OEMs report SystemUI noise.
                 if (!pkg.contains("chrome") && !pkg.contains("google")
                         && !pkg.contains("searchbox")) {
                     return;
@@ -145,11 +156,12 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
     private void scanAllWindows(String reason) {
         Set<String> seen = new HashSet<>();
         StringBuilder all = new StringBuilder();
+        List<AccessibilityNodeInfo> textNodes = new ArrayList<>();
 
         AccessibilityNodeInfo active = getRootInActiveWindow();
         if (active != null) {
             try {
-                collectText(active, all, seen);
+                collectText(active, all, seen, textNodes);
             } finally {
                 active.recycle();
             }
@@ -167,7 +179,7 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
                         if (pkg != null && !isGoogleUiPackage(pkg.toString())) {
                             continue;
                         }
-                        collectText(root, all, seen);
+                        collectText(root, all, seen, textNodes);
                     } finally {
                         root.recycle();
                     }
@@ -176,6 +188,7 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         }
 
         String blob = all.toString().trim();
+        recycleNodes(textNodes);
         if (blob.length() < MIN_ANSWER_LEN) return;
 
         String query = pendingQuery.get();
@@ -191,9 +204,49 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
             lastChangeMs = now;
             if (candidate.length() >= MIN_EMIT_LEN) {
                 MainActivity.onChromeCaptureProgress(
-                        "жду ответ Chrome · " + candidate.length() + " симв.");
+                        "читаю экран · " + candidate.length() + " симв.");
             }
         }
+    }
+
+    /** Tap visible Copy / Копировать controls in Chrome AI UI when present. */
+    private void tryClickCopyControls() {
+        if (delivered.get() || bestCandidate.length() < MIN_EMIT_LEN) return;
+        long now = System.currentTimeMillis();
+        if (now - captureStartedMs < 3500) return; // wait for answer to appear
+        if (now - lastChangeMs > STABLE_MS + 500) {
+            // Answer looks stable — try UI copy once-ish via node actions below in emit.
+        }
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null) return;
+        try {
+            clickCopyLike(root);
+        } finally {
+            root.recycle();
+        }
+    }
+
+    private boolean clickCopyLike(AccessibilityNodeInfo node) {
+        if (node == null) return false;
+        CharSequence t = node.getText();
+        CharSequence d = node.getContentDescription();
+        String label = ((t != null ? t.toString() : "") + " "
+                + (d != null ? d.toString() : "")).toLowerCase(Locale.ROOT).trim();
+        if ((label.equals("копировать") || label.equals("copy") || label.equals("copy text")
+                || label.contains("копировать ответ") || label.equals("copy answer"))
+                && node.isClickable()) {
+            return node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+        }
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child == null) continue;
+            try {
+                if (clickCopyLike(child)) return true;
+            } finally {
+                child.recycle();
+            }
+        }
+        return false;
     }
 
     private void pollClipboard() {
@@ -209,22 +262,24 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
             String q = pendingQuery.get();
             if (q != null && !q.isEmpty() && text.equalsIgnoreCase(q)) return;
             if (isUiChromeJunk(text) && text.length() < 80) return;
-            // Prefer clipboard if it looks like a real answer (user copy or Chrome share).
             if (text.length() >= MIN_EMIT_LEN) {
-                int score = scoreCandidate(text, q) + 40; // clipboard bias
+                int score = scoreCandidate(text, q) + 30;
                 long now = System.currentTimeMillis();
                 if (score >= bestScore) {
                     bestScore = score;
                     bestCandidate = text;
                     lastChangeMs = now;
                 }
-                // If clipboard text is long and stable vs query, emit sooner.
-                if (text.length() >= 50 && !text.equalsIgnoreCase(q != null ? q : "")) {
-                    emitOnce(text, "clipboard");
+                // User or auto-copy landed in clipboard — accept if long enough.
+                if (text.length() >= 40 && (q == null || !text.equalsIgnoreCase(q))) {
+                    // Only emit clipboard if it looks like our answer (not unrelated clip).
+                    if (bestCandidate.length() >= MIN_EMIT_LEN
+                            || text.length() >= 60) {
+                        emitOnce(text, "clipboard-auto");
+                    }
                 }
             }
         } catch (Exception ignored) {
-            // OEM clipboard restrictions — ignore.
         }
     }
 
@@ -233,24 +288,114 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         String emit = bestCandidate;
         if (TextUtils.isEmpty(emit) || emit.length() < MIN_EMIT_LEN) return;
         long now = System.currentTimeMillis();
-        // Ignore first 2.2s — page chrome / query echo.
-        if (now - captureStartedMs < 2200) return;
+        if (now - captureStartedMs < 2000) return;
         if (now - lastChangeMs < STABLE_MS) return;
-        emitOnce(emit, "a11y");
+        emitOnce(emit, "a11y-auto");
     }
 
-    private static void emitOnce(String text, String source) {
+    private void emitOnce(String text, String source) {
         if (TextUtils.isEmpty(text)) return;
         String clean = text.trim();
         if (clean.length() < MIN_EMIT_LEN) return;
         if (!delivered.compareAndSet(false, true)) return;
         capturing.set(false);
         lastEmitted.set(clean);
-        ChromeAiAccessibilityService svc = sInstance;
-        if (svc != null) {
-            svc.pollHandler.removeCallbacks(svc.pollRunnable);
-        }
+        pollHandler.removeCallbacks(pollRunnable);
+
+        // Auto-copy: put answer on clipboard (AccessibilityService may set clip).
+        autoCopyToClipboard(clean);
+        // Also try selecting/copying the on-screen node that matches.
+        tryNodeCopy(clean);
+
+        MainActivity.onChromeCaptureProgress("ответ пойман · авто");
         MainActivity.deliverChromeAiAnswer(clean, source);
+    }
+
+    private void autoCopyToClipboard(String text) {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null) return;
+            cm.setPrimaryClip(ClipData.newPlainText("CGB AI", text));
+            MainActivity.onChromeCaptureProgress("авто-копирование OK · " + text.length());
+        } catch (Exception e) {
+            // Still deliver via a11y text even if clip set fails.
+        }
+    }
+
+    private void tryNodeCopy(String answer) {
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null) return;
+        try {
+            AccessibilityNodeInfo best = findBestTextNode(root, answer);
+            if (best == null) return;
+            try {
+                if (best.isLongClickable()) {
+                    best.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK);
+                }
+                // Select all text in editable/text node when possible.
+                Bundle args = new Bundle();
+                CharSequence t = best.getText();
+                if (t != null && t.length() > 0) {
+                    args.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0);
+                    args.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, t.length());
+                    best.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, args);
+                }
+                best.performAction(AccessibilityNodeInfo.ACTION_COPY);
+            } finally {
+                best.recycle();
+            }
+        } catch (Exception ignored) {
+        } finally {
+            root.recycle();
+        }
+    }
+
+    @Nullable
+    private AccessibilityNodeInfo findBestTextNode(AccessibilityNodeInfo node, String answer) {
+        if (node == null || answer == null) return null;
+        AccessibilityNodeInfo best = null;
+        int bestLen = 0;
+        CharSequence t = node.getText();
+        if (t != null) {
+            String s = t.toString().trim();
+            if (s.length() >= 20 && !isUiChromeJunk(s)
+                    && (answer.contains(s) || s.contains(answer.substring(0, Math.min(40, answer.length()))))) {
+                best = AccessibilityNodeInfo.obtain(node);
+                bestLen = s.length();
+            }
+        }
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child == null) continue;
+            try {
+                AccessibilityNodeInfo cand = findBestTextNode(child, answer);
+                if (cand != null) {
+                    CharSequence ct = cand.getText();
+                    int len = ct != null ? ct.length() : 0;
+                    if (len > bestLen) {
+                        if (best != null) best.recycle();
+                        best = cand;
+                        bestLen = len;
+                    } else {
+                        cand.recycle();
+                    }
+                }
+            } finally {
+                child.recycle();
+            }
+        }
+        return best;
+    }
+
+    private static void recycleNodes(List<AccessibilityNodeInfo> nodes) {
+        if (nodes == null) return;
+        for (AccessibilityNodeInfo n : nodes) {
+            try {
+                if (n != null) n.recycle();
+            } catch (Exception ignored) {
+            }
+        }
+        nodes.clear();
     }
 
     private static boolean isGoogleUiPackage(String pkg) {
@@ -267,7 +412,8 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
                 || p.contains("webview");
     }
 
-    private static void collectText(AccessibilityNodeInfo node, StringBuilder out, Set<String> seen) {
+    private static void collectText(AccessibilityNodeInfo node, StringBuilder out,
+                                    Set<String> seen, List<AccessibilityNodeInfo> textNodes) {
         if (node == null) return;
         appendNodeText(node, out, seen);
         int n = node.getChildCount();
@@ -275,7 +421,7 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child == null) continue;
             try {
-                collectText(child, out, seen);
+                collectText(child, out, seen, textNodes);
             } finally {
                 child.recycle();
             }
@@ -313,10 +459,6 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         }
     }
 
-    /**
-     * Join non-junk lines into the AI answer. Chrome splits one paragraph into
-     * many short TextViews — do not require each line to be long.
-     */
     private static String pickBestAnswer(String blob, String query) {
         String[] lines = blob.split("\\n+");
         StringBuilder multi = new StringBuilder();
@@ -344,7 +486,6 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         }
 
         String joined = multi.toString().trim();
-        // Prefer the largest contiguous block if joined is polluted with nav crumbs.
         if (bestBlock.length() >= MIN_ANSWER_LEN
                 && bestBlock.length() + 40 < joined.length()
                 && countJunkRatio(joined) > 0.25) {
@@ -365,7 +506,6 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         String sl = s.toLowerCase(Locale.ROOT).trim();
         if (sl.equals(ql)) return true;
         if (ql.length() > 8 && sl.equals(ql + "?")) return true;
-        // Exact query repeated as its own short node
         return ql.length() > 12 && sl.contains(ql) && s.length() < query.length() + 24;
     }
 
@@ -394,7 +534,6 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
             if (cl.equals(ql)) return 0;
             if (cl.contains(ql) && candidate.length() < query.length() + 40) return 10;
         }
-        // Prefer Cyrillic / letter-heavy answers over URL/nav garbage.
         int letters = 0;
         for (int i = 0; i < candidate.length(); i++) {
             if (Character.isLetter(candidate.charAt(i))) letters++;
