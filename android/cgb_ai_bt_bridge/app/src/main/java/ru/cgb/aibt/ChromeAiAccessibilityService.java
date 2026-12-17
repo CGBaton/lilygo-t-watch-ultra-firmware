@@ -74,6 +74,68 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
      * Type {@code query} into the open Chrome AI Mode input and submit.
      * Returns false if no editable field / send control found.
      */
+    /** True if Chrome AI Mode composer (editable input) is visible. */
+    public static boolean hasChatInput() {
+        ChromeAiAccessibilityService svc = sInstance;
+        if (svc == null) return false;
+        final CountDownLatch done = new CountDownLatch(1);
+        final AtomicBoolean ok = new AtomicBoolean(false);
+        svc.pollHandler.post(() -> {
+            try {
+                AccessibilityNodeInfo root = svc.getRootInActiveWindow();
+                if (root == null) root = svc.findChromeRoot();
+                if (root == null) return;
+                try {
+                    AccessibilityNodeInfo input = svc.findChatInput(root);
+                    if (input != null) {
+                        ok.set(true);
+                        input.recycle();
+                    }
+                } finally {
+                    root.recycle();
+                }
+            } catch (Exception ignored) {
+            } finally {
+                done.countDown();
+            }
+        });
+        try {
+            done.await(3, TimeUnit.SECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+        return ok.get();
+    }
+
+    /** Click «Режим ИИ» / AI Mode / Ask controls if the composer is not ready yet. */
+    public static boolean tryActivateAiModeUi() {
+        ChromeAiAccessibilityService svc = sInstance;
+        if (svc == null) return false;
+        final CountDownLatch done = new CountDownLatch(1);
+        final AtomicBoolean ok = new AtomicBoolean(false);
+        svc.pollHandler.post(() -> {
+            try {
+                AccessibilityNodeInfo root = svc.getRootInActiveWindow();
+                if (root == null) root = svc.findChromeRoot();
+                if (root == null) return;
+                try {
+                    ok.set(svc.clickAiModeEntry(root));
+                } finally {
+                    root.recycle();
+                }
+            } catch (Exception ignored) {
+            } finally {
+                done.countDown();
+            }
+        });
+        try {
+            done.await(4, TimeUnit.SECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+        return ok.get();
+    }
+
     public static boolean submitToOpenChat(String query) {
         ChromeAiAccessibilityService svc = sInstance;
         if (svc == null || TextUtils.isEmpty(query)) return false;
@@ -85,7 +147,6 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
                 svc.scanAllWindows();
                 String snap = bestCandidate;
                 if (TextUtils.isEmpty(snap)) {
-                    // Force a raw extract for baseline even if score low.
                     snap = lastEmitted.get();
                 }
                 if (!TextUtils.isEmpty(snap)) baselineAnswer.set(snap);
@@ -254,6 +315,44 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
             r.recycle();
         }
         return null;
+    }
+
+    private boolean clickAiModeEntry(AccessibilityNodeInfo node) {
+        if (node == null) return false;
+        CharSequence t = node.getText();
+        CharSequence d = node.getContentDescription();
+        String label = ((t != null ? t : "") + " " + (d != null ? d : ""))
+                .toLowerCase(Locale.ROOT).trim();
+        boolean match = label.contains("режим ии") || label.contains("ai mode")
+                || label.equals("ии") || label.equals("ai")
+                || label.contains("ask ai") || label.contains("try ai")
+                || label.contains("спросить ии") || label.contains("агент");
+        if (match && (node.isClickable() || node.isFocusable())) {
+            AccessibilityNodeInfo clickable = node;
+            AccessibilityNodeInfo toRecycle = null;
+            while (clickable != null && !clickable.isClickable()) {
+                AccessibilityNodeInfo p = clickable.getParent();
+                if (toRecycle != null) toRecycle.recycle();
+                toRecycle = p;
+                clickable = p;
+            }
+            boolean ok = false;
+            if (clickable != null && clickable.isClickable()) {
+                ok = clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+            }
+            if (toRecycle != null && toRecycle != node) toRecycle.recycle();
+            if (ok) return true;
+        }
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo c = node.getChild(i);
+            if (c == null) continue;
+            try {
+                if (clickAiModeEntry(c)) return true;
+            } finally {
+                c.recycle();
+            }
+        }
+        return false;
     }
 
     /** Prefer bottom-most editable field (chat composer). */
