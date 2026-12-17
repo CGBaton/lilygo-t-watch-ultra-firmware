@@ -36,8 +36,11 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
     private static final long POLL_MS = 350;
     private static final long STABLE_MS = 2800;
     private static final long MIN_WAIT_MS = 4000;
-    private static final int MIN_ANSWER_LEN = 50;
-    private static final int MIN_EMIT_LEN = 55;
+    private static final int MIN_ANSWER_LEN = 40;
+    private static final int MIN_EMIT_LEN = 45;
+    /** Lead summary only — first lines of the newest AI reply (not the long bottom). */
+    private static final int TOP_LINES = 5;
+    private static final int TOP_MAX_CHARS = 480;
 
     private static final Pattern URL_RE = Pattern.compile(
             "(?i)\\b((https?://|www\\.)\\S+|\\S+\\.(com|ru|org|net|io|html)(/\\S*)?)");
@@ -753,13 +756,19 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         if (score < 40) return;
 
         long now = System.currentTimeMillis();
-        if (score > bestScore
-                || (score >= bestScore - 8 && candidate.length() > bestCandidate.length() + 24)) {
-            bestScore = score;
+        // Top lead only: update while the summary streams, not when bottom essay grows.
+        boolean better = score > bestScore;
+        boolean sameLeadGrowing = !TextUtils.isEmpty(bestCandidate)
+                && candidate.startsWith(bestCandidate.substring(0, Math.min(36, bestCandidate.length())))
+                && candidate.length() > bestCandidate.length()
+                && candidate.length() <= TOP_MAX_CHARS + 40;
+        boolean replaceShort = bestCandidate.length() < MIN_EMIT_LEN && candidate.length() >= MIN_EMIT_LEN;
+        if (better || sameLeadGrowing || replaceShort) {
+            bestScore = Math.max(bestScore, score);
             bestCandidate = candidate;
             lastChangeMs = now;
             sawNewContent = true;
-            MainActivity.onChromeCaptureProgress("читаю ответ · " + candidate.length() + " симв.");
+            MainActivity.onChromeCaptureProgress("краткий ответ · " + candidate.length() + " симв.");
         }
     }
 
@@ -843,17 +852,19 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
     }
 
     private static String extractAnswer(List<String> lines, String query) {
-        // Prefer text AFTER the latest echo of this query (newest AI reply in the chat).
+        // Text AFTER the latest echo of THIS query only (ignore previous Q/A).
         int afterQuery = -1;
         if (query != null && query.length() > 3) {
             for (int i = 0; i < lines.size(); i++) {
                 if (isQueryEcho(cleanLine(lines.get(i)), query)) afterQuery = i;
             }
         }
+        if (afterQuery < 0) {
+            // Without a clear query echo, do not scrape older chat content.
+            return "";
+        }
         List<String> slice = new ArrayList<>();
-        int startAt = afterQuery >= 0 ? afterQuery + 1 : 0;
-        for (int i = startAt; i < lines.size(); i++) slice.add(lines.get(i));
-        if (slice.isEmpty()) slice.addAll(lines);
+        for (int i = afterQuery + 1; i < lines.size(); i++) slice.add(lines.get(i));
 
         List<String> body = new ArrayList<>();
         boolean started = false;
@@ -861,7 +872,7 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
             String s = cleanLine(raw);
             if (s.isEmpty()) continue;
             if (isSectionStop(s)) {
-                if (started && joinedLen(body) >= MIN_ANSWER_LEN) break;
+                if (started) break; // end of lead / start of sources
                 continue;
             }
             if (isUiChromeJunk(s)) continue;
@@ -870,46 +881,41 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
             if (looksLikeSourceCard(s)) continue;
             if (looksLikeCodeOrHtml(s)) continue;
             if (isMostlyUrl(s)) continue;
-            if (!started && s.length() < 22) continue;
+            if (!started && s.length() < 16) continue;
+            // Soft break: short heading after we already have lead → stop (bottom detail).
+            if (started && s.length() < 28 && !s.contains(".") && !s.contains(",")
+                    && !s.contains("!") && letterRatio(s) < 0.7f) {
+                break;
+            }
             body.add(s);
             started = true;
+            if (body.size() >= TOP_LINES + 2) break; // don't keep collecting long bottom
         }
-        // Latest prose block in this slice (not the longest older one).
-        String latest = latestProseBlock(body);
-        if (latest.length() >= MIN_ANSWER_LEN) {
-            return stripQueryPrefix(latest, query);
-        }
-        String bestPara = longestProseBlock(body);
-        if (bestPara.length() >= MIN_ANSWER_LEN) {
-            return stripQueryPrefix(bestPara, query);
-        }
-        return stripQueryPrefix(joinBody(body), query);
+        // FIRST ~5 lines of this reply — short top summary, not longest/bottom block.
+        return topLeadSummary(body, query);
     }
 
-    /** Last contiguous prose run — newest AI answer in a sticky chat. */
-    private static String latestProseBlock(List<String> body) {
-        String latest = "";
-        StringBuilder cur = new StringBuilder();
+    /** Leading summary of the newest reply: first ~5 prose lines / ~480 chars. */
+    private static String topLeadSummary(List<String> body, String query) {
+        if (body == null || body.isEmpty()) return "";
+        StringBuilder out = new StringBuilder();
+        int used = 0;
         for (String s : body) {
-            boolean breakHere = s.length() < 30 && !s.contains(".") && !s.contains(",")
-                    && !s.contains("!");
-            if (letterRatio(s) < 0.4f) breakHere = true;
-            if (breakHere) {
-                String block = cur.toString().trim();
-                if (block.length() >= MIN_ANSWER_LEN && letterRatio(block) >= 0.5f) {
-                    latest = block;
-                }
-                cur.setLength(0);
-                continue;
-            }
-            if (cur.length() > 0) cur.append(' ');
-            cur.append(s);
+            if (TextUtils.isEmpty(s)) continue;
+            if (out.length() > 0) out.append(' ');
+            out.append(s);
+            used++;
+            if (used >= TOP_LINES || out.length() >= TOP_MAX_CHARS) break;
         }
-        String block = cur.toString().trim();
-        if (block.length() >= MIN_ANSWER_LEN && letterRatio(block) >= 0.5f) {
-            latest = block;
+        String s = stripQueryPrefix(out.toString().trim(), query);
+        if (s.length() > TOP_MAX_CHARS) {
+            // Cut on word boundary.
+            int cut = TOP_MAX_CHARS;
+            while (cut > TOP_MAX_CHARS - 40 && cut > 0 && s.charAt(cut - 1) != ' ') cut--;
+            if (cut < 40) cut = TOP_MAX_CHARS;
+            s = s.substring(0, Math.min(cut, s.length())).trim();
         }
-        return latest;
+        return s;
     }
 
     private static String finalizeAnswer(String text, String query) {
@@ -931,47 +937,14 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         s = s.replaceAll("(?i)\\s*(источники|sources|related questions?)\\s*$", "").trim();
         if (looksLikeCodeOrHtml(s) || isMostlyUrl(s)) return "";
         if (letterRatio(s) < 0.45f && s.length() > 40) return "";
+        // Keep only the lead — never expand into a long essay on the watch.
+        if (s.length() > TOP_MAX_CHARS) {
+            int cut = TOP_MAX_CHARS;
+            while (cut > TOP_MAX_CHARS - 40 && cut > 0 && s.charAt(cut - 1) != ' ') cut--;
+            if (cut < 40) cut = Math.min(TOP_MAX_CHARS, s.length());
+            s = s.substring(0, cut).trim();
+        }
         return s;
-    }
-
-    private static String joinBody(List<String> body) {
-        StringBuilder sb = new StringBuilder();
-        for (String s : body) {
-            if (sb.length() > 0) sb.append(' ');
-            sb.append(s);
-        }
-        return sb.toString().trim();
-    }
-
-    private static int joinedLen(List<String> body) {
-        int n = 0;
-        for (String s : body) n += s.length();
-        return n;
-    }
-
-    private static String longestProseBlock(List<String> body) {
-        String best = "";
-        StringBuilder cur = new StringBuilder();
-        for (String s : body) {
-            boolean breakHere = false;
-            if (s.length() < 30 && !s.contains(".") && !s.contains(",") && !s.contains("!")) {
-                breakHere = true;
-            }
-            if (letterRatio(s) < 0.4f) breakHere = true;
-            if (breakHere) {
-                if (cur.length() > best.length() && letterRatio(cur.toString()) >= 0.5f) {
-                    best = cur.toString().trim();
-                }
-                cur.setLength(0);
-                continue;
-            }
-            if (cur.length() > 0) cur.append(' ');
-            cur.append(s);
-        }
-        if (cur.length() > best.length() && letterRatio(cur.toString()) >= 0.5f) {
-            best = cur.toString().trim();
-        }
-        return best;
     }
 
     private static float letterRatio(String s) {

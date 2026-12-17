@@ -1555,7 +1555,7 @@ public class MainActivity extends AppCompatActivity {
         String ans = sChromeAnswer;
         if (TextUtils.isEmpty(ans)) {
             final String late = ChromeAiAccessibilityService.getBestCandidate();
-            if (!TextUtils.isEmpty(late) && late.length() >= 50) {
+            if (!TextUtils.isEmpty(late) && late.length() >= 40) {
                 ans = late;
                 sChromeSource = "a11y-late";
                 ui.post(() -> {
@@ -1573,7 +1573,8 @@ public class MainActivity extends AppCompatActivity {
             setStatus("ответ пойман");
             log("источник: sticky-chat");
         });
-        return cleanupLlm(ans);
+        // Chrome AI Mode: short top lead only (not long bottom detail).
+        return cleanupLlmLead(ans);
     }
 
     /** Bring Chrome / Google app forward without opening a new AI search URL. */
@@ -1901,6 +1902,18 @@ public class MainActivity extends AppCompatActivity {
         // Allow slightly longer school answers with formulas (watch MAX_ANSWER ~1800)
         if (body.length() > 1200) body = body.substring(0, 1200);
         return body;
+    }
+
+    /** Short top summary for Chrome AI Mode (~5 lines / 480 chars). */
+    private static String cleanupLlmLead(String body) {
+        body = cleanupLlm(body);
+        if (body == null) return null;
+        final int max = 480;
+        if (body.length() <= max) return body;
+        int cut = max;
+        while (cut > max - 40 && cut > 0 && body.charAt(cut - 1) != ' ') cut--;
+        if (cut < 40) cut = max;
+        return body.substring(0, Math.min(cut, body.length())).trim();
     }
 
     /** Wikipedia tuned for formulas/theorems — longer extract, skip bio pages. */
