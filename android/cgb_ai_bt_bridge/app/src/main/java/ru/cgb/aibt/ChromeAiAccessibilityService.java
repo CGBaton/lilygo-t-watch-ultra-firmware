@@ -2,6 +2,8 @@ package ru.cgb.aibt;
 
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.AccessibilityServiceInfo;
+import android.accessibilityservice.GestureDescription;
+import android.graphics.Path;
 import android.graphics.Rect;
 import android.os.Build;
 import android.os.Bundle;
@@ -259,41 +261,58 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
 
     private boolean typeAndSubmit(String query) {
         AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null) {
-            // Try any Chrome window.
-            root = findChromeRoot();
-        }
+        if (root == null) root = findChromeRoot();
         if (root == null) return false;
         try {
             AccessibilityNodeInfo input = findChatInput(root);
-            if (input == null) return false;
+            if (input == null) {
+                MainActivity.onChromeCaptureProgress("нет поля чата ИИ");
+                return false;
+            }
             try {
                 input.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
                 input.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                try { Thread.sleep(120); } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
                 Bundle args = new Bundle();
                 args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, query);
                 boolean set = input.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
                 if (!set) {
-                    // Fallback: paste-like via clipboard is avoided; try focus + set again.
                     input.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
                     set = input.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
                 }
                 if (!set) return false;
 
-                // Prefer clicking Send; else IME Enter on the input.
-                boolean sent = clickSendNear(root) || clickSendNear(input);
-                if (!sent && Build.VERSION.SDK_INT >= 30) {
-                    sent = input.performAction(
-                            AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId());
+                try { Thread.sleep(250); } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
                 }
-                if (!sent) {
-                    // Last resort: look for clickable parent send icon after set text.
-                    sent = clickSendNear(getRootInActiveWindow());
+
+                // Refresh root — Send often appears only after text is set.
+                AccessibilityNodeInfo liveRoot = getRootInActiveWindow();
+                if (liveRoot == null) liveRoot = findChromeRoot();
+                boolean sent = false;
+                try {
+                    // 1) IME Enter on composer
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        sent = input.performAction(
+                                AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId());
+                    }
+                    // 2) Send control near the composer (siblings / parent row)
+                    if (!sent) sent = clickSendNearComposer(input);
+                    // 3) Send anywhere in Chrome AI chrome (strict labels only)
+                    if (!sent && liveRoot != null) sent = clickSendNear(liveRoot);
+                    // 4) Gesture tap on nearest send-looking clickable to the right of input
+                    if (!sent) sent = gestureTapSendNear(input, liveRoot != null ? liveRoot : root);
+                } finally {
+                    if (liveRoot != null && liveRoot != root) liveRoot.recycle();
                 }
+
                 MainActivity.onChromeCaptureProgress(sent
                         ? "вопрос отправлен в чат"
-                        : "текст введён — нажмите Отправить в Chrome");
-                return true; // text is in the field even if send click missed
+                        : "не нажалась Отправить");
+                // Must actually send — otherwise watch waits on unsent text.
+                return sent;
             } finally {
                 input.recycle();
             }
@@ -355,56 +374,110 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         return false;
     }
 
-    /** Prefer bottom-most editable field (chat composer). */
+    /**
+     * AI Mode chat composer only. Rejects omnibox, review/feedback, rating, search.
+     * Returns null if no confident match (do not fall back to random EditText).
+     */
     private AccessibilityNodeInfo findChatInput(AccessibilityNodeInfo root) {
         List<AccessibilityNodeInfo> edits = new ArrayList<>();
         collectEditables(root, edits);
         if (edits.isEmpty()) return null;
 
         AccessibilityNodeInfo best = null;
-        int bestBottom = -1;
-        int bestScore = -1;
+        int bestScore = Integer.MIN_VALUE;
         for (AccessibilityNodeInfo n : edits) {
-            int sc = scoreInput(n);
-            Rect r = new Rect();
-            n.getBoundsInScreen(r);
-            int bottom = r.bottom;
-            if (sc > bestScore || (sc == bestScore && bottom > bestBottom)) {
+            int sc = scoreAiComposer(n);
+            if (sc > bestScore) {
                 if (best != null) best.recycle();
                 best = AccessibilityNodeInfo.obtain(n);
                 bestScore = sc;
-                bestBottom = bottom;
             }
         }
         for (AccessibilityNodeInfo n : edits) n.recycle();
+        // Require a real AI composer score — never pick feedback/review by default.
+        if (bestScore < 45) {
+            if (best != null) best.recycle();
+            return null;
+        }
         return best;
     }
 
-    private static int scoreInput(AccessibilityNodeInfo n) {
-        int sc = 10;
-        if (n.isEditable()) sc += 20;
-        if (n.isFocused()) sc += 15;
+    private static int scoreAiComposer(AccessibilityNodeInfo n) {
+        if (n == null || !n.isEditable()) return -1000;
         CharSequence h = null;
         if (Build.VERSION.SDK_INT >= 26) h = n.getHintText();
         CharSequence t = n.getText();
         CharSequence d = n.getContentDescription();
+        String viewId = n.getViewIdResourceName() != null ? n.getViewIdResourceName() : "";
         String blob = ((h != null ? h : "") + " " + (t != null ? t : "") + " "
-                + (d != null ? d : "")).toLowerCase(Locale.ROOT);
-        if (blob.contains("ask") || blob.contains("спрос") || blob.contains("сообщен")
-                || blob.contains("message") || blob.contains("prompt")
-                || blob.contains("ии") || blob.contains("ai") || blob.contains("писать")) {
-            sc += 25;
+                + (d != null ? d : "") + " " + viewId).toLowerCase(Locale.ROOT);
+
+        // Hard reject: reviews / feedback / rating / search / omnibox.
+        if (blobContainsAny(blob,
+                "review", "feedback", "отзыв", "оценк", "rating", "rate this",
+                "комментар", "comment", "report a", "жалоб", "survey", "опрос",
+                "omnibox", "address", "url bar", "поиск google", "search google",
+                "search or type", "введите запрос", "location", "password")) {
+            return -1000;
         }
-        // Address bar / URL field — reject.
-        if (blob.contains("address") || blob.contains("url") || blob.contains("поиск google")
-                || blob.contains("search google") || blob.contains("omnibox")) {
-            sc -= 100;
+
+        int sc = 20;
+        if (n.isFocused()) sc += 10;
+        if (n.isMultiLine()) sc += 25;
+
+        // Positive AI composer hints.
+        if (blobContainsAny(blob,
+                "ask anything", "ask ai", "спросите", "спросить", "что угодно",
+                "message", "сообщен", "prompt", "enter a prompt",
+                "напишите", "режим ии", "ai mode", "chat")) {
+            sc += 50;
         }
+        if (blobContainsAny(blob, "ии", "ai")) sc += 10;
+
         Rect r = new Rect();
         n.getBoundsInScreen(r);
-        // Prefer lower on screen (composer).
-        sc += Math.min(40, r.bottom / 40);
+        int hPx = Math.max(1, r.height());
+        int wPx = Math.max(1, r.width());
+        // Composer is usually wide and near the bottom.
+        if (wPx > 350) sc += 20;
+        if (hPx >= 48 && hPx <= 280) sc += 15;
+        if (r.bottom > 1200) sc += 25;
+        else if (r.bottom > 800) sc += 10;
+        // Tiny fields are often stars/search crumbs.
+        if (wPx < 120 || hPx < 36) sc -= 40;
+
+        // Prefer fields that have a send-like sibling nearby.
+        if (hasNearbySendCue(n)) sc += 35;
+
         return sc;
+    }
+
+    private static boolean blobContainsAny(String blob, String... keys) {
+        if (blob == null) return false;
+        for (String k : keys) {
+            if (blob.contains(k)) return true;
+        }
+        return false;
+    }
+
+    private static boolean hasNearbySendCue(AccessibilityNodeInfo n) {
+        AccessibilityNodeInfo p = n.getParent();
+        if (p == null) return false;
+        try {
+            AccessibilityNodeInfo s = findSendButton(p);
+            if (s != null) {
+                s.recycle();
+                return true;
+            }
+            AccessibilityNodeInfo c = findClickableSendIn(p);
+            if (c != null) {
+                c.recycle();
+                return true;
+            }
+            return false;
+        } finally {
+            p.recycle();
+        }
     }
 
     private static void collectEditables(AccessibilityNodeInfo node, List<AccessibilityNodeInfo> out) {
@@ -424,45 +497,179 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         }
     }
 
+    /** Click Send in the same toolbar/row as the composer. */
+    private boolean clickSendNearComposer(AccessibilityNodeInfo input) {
+        if (input == null) return false;
+        AccessibilityNodeInfo walk = AccessibilityNodeInfo.obtain(input);
+        for (int depth = 0; depth < 5 && walk != null; depth++) {
+            AccessibilityNodeInfo send = findSendButton(walk);
+            if (send == null) send = findClickableSendIn(walk);
+            if (send != null) {
+                try {
+                    boolean ok = performClick(send);
+                    if (ok) return true;
+                    ok = gestureTapNode(send);
+                    if (ok) return true;
+                } finally {
+                    send.recycle();
+                }
+            }
+            AccessibilityNodeInfo parent = walk.getParent();
+            walk.recycle();
+            walk = parent;
+        }
+        if (walk != null) walk.recycle();
+        return false;
+    }
+
     private boolean clickSendNear(AccessibilityNodeInfo root) {
         if (root == null) return false;
         AccessibilityNodeInfo send = findSendButton(root);
+        if (send == null) send = findClickableSendIn(root);
         if (send == null) return false;
         try {
-            AccessibilityNodeInfo clickable = send;
-            while (clickable != null && !clickable.isClickable()) {
-                AccessibilityNodeInfo p = clickable.getParent();
-                if (clickable != send) clickable.recycle();
-                clickable = p;
-            }
-            if (clickable != null && clickable.isClickable()) {
-                boolean ok = clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK);
-                if (clickable != send) clickable.recycle();
-                return ok;
-            }
-            return send.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+            return performClick(send) || gestureTapNode(send);
         } finally {
             send.recycle();
         }
     }
 
-    private AccessibilityNodeInfo findSendButton(AccessibilityNodeInfo node) {
-        if (node == null) return null;
+    private static boolean performClick(AccessibilityNodeInfo node) {
+        if (node == null) return false;
+        if (node.isClickable()) {
+            return node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+        }
+        AccessibilityNodeInfo p = node.getParent();
+        int guard = 0;
+        while (p != null && guard++ < 4) {
+            if (p.isClickable()) {
+                boolean ok = p.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                p.recycle();
+                return ok;
+            }
+            AccessibilityNodeInfo next = p.getParent();
+            p.recycle();
+            p = next;
+        }
+        if (p != null) p.recycle();
+        return node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+    }
+
+    private boolean gestureTapSendNear(AccessibilityNodeInfo input, AccessibilityNodeInfo root) {
+        if (input == null || root == null) return false;
+        Rect in = new Rect();
+        input.getBoundsInScreen(in);
+        AccessibilityNodeInfo best = null;
+        int bestDist = Integer.MAX_VALUE;
+        List<AccessibilityNodeInfo> cands = new ArrayList<>();
+        collectClickables(root, cands);
+        for (AccessibilityNodeInfo c : cands) {
+            Rect r = new Rect();
+            c.getBoundsInScreen(r);
+            // Same vertical band, to the right of composer.
+            if (Math.abs(r.centerY() - in.centerY()) > 120) continue;
+            if (r.centerX() < in.centerX()) continue;
+            if (!looksLikeSendControl(c) && r.width() > 120) continue;
+            int dist = Math.abs(r.centerX() - in.right) + Math.abs(r.centerY() - in.centerY());
+            if (dist < bestDist) {
+                if (best != null) best.recycle();
+                best = AccessibilityNodeInfo.obtain(c);
+                bestDist = dist;
+            }
+        }
+        for (AccessibilityNodeInfo c : cands) c.recycle();
+        if (best == null) return false;
+        try {
+            return performClick(best) || gestureTapNode(best);
+        } finally {
+            best.recycle();
+        }
+    }
+
+    private boolean gestureTapNode(AccessibilityNodeInfo node) {
+        if (node == null || Build.VERSION.SDK_INT < 24) return false;
+        Rect r = new Rect();
+        node.getBoundsInScreen(r);
+        if (r.width() <= 0 || r.height() <= 0) return false;
+        final CountDownLatch done = new CountDownLatch(1);
+        final AtomicBoolean ok = new AtomicBoolean(false);
+        Path path = new Path();
+        path.moveTo(r.exactCenterX(), r.exactCenterY());
+        GestureDescription.StrokeDescription stroke =
+                new GestureDescription.StrokeDescription(path, 0, 60);
+        GestureDescription gesture = new GestureDescription.Builder().addStroke(stroke).build();
+        boolean started = dispatchGesture(gesture, new GestureResultCallback() {
+            @Override
+            public void onCompleted(GestureDescription gestureDescription) {
+                ok.set(true);
+                done.countDown();
+            }
+
+            @Override
+            public void onCancelled(GestureDescription gestureDescription) {
+                done.countDown();
+            }
+        }, null);
+        if (!started) return false;
+        try {
+            done.await(2, TimeUnit.SECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+        return ok.get();
+    }
+
+    private static void collectClickables(AccessibilityNodeInfo node, List<AccessibilityNodeInfo> out) {
+        if (node == null) return;
+        if (node.isClickable()) out.add(AccessibilityNodeInfo.obtain(node));
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo c = node.getChild(i);
+            if (c == null) continue;
+            try {
+                collectClickables(c, out);
+            } finally {
+                c.recycle();
+            }
+        }
+    }
+
+    private static boolean looksLikeSendControl(AccessibilityNodeInfo node) {
+        if (node == null) return false;
         CharSequence t = node.getText();
         CharSequence d = node.getContentDescription();
-        String label = ((t != null ? t : "") + " " + (d != null ? d : ""))
+        String id = node.getViewIdResourceName() != null ? node.getViewIdResourceName() : "";
+        String label = ((t != null ? t : "") + " " + (d != null ? d : "") + " " + id)
                 .toLowerCase(Locale.ROOT).trim();
+        if (label.contains("feedback") || label.contains("отзыв") || label.contains("review")
+                || label.contains("thumb") || label.contains("like") || label.contains("share")
+                || label.contains("поделиться") || label.contains("mic") || label.contains("микроф")) {
+            return false;
+        }
         if (label.equals("send") || label.equals("отправить") || label.equals("submit")
                 || label.contains("send message") || label.contains("отправить сообщ")
+                || label.contains("arrow_upward") || label.contains("arrow upward")
+                || label.contains("send_button") || label.contains("ic_send")
                 || label.equals("arrow forward") || label.contains("отправ")) {
-            return AccessibilityNodeInfo.obtain(node);
+            return true;
         }
-        // Material send icon often has empty text but is clickable ImageButton near input.
-        if (node.isClickable() && node.getClassName() != null) {
-            String cls = node.getClassName().toString().toLowerCase(Locale.ROOT);
-            if ((cls.contains("imagebutton") || cls.contains("button"))
-                    && (label.contains("send") || label.contains("отправ")
-                    || label.contains("arrow"))) {
+        Rect r = new Rect();
+        node.getBoundsInScreen(r);
+        // Small square icon next to composer often is send with empty label.
+        return node.isClickable() && r.width() > 24 && r.width() < 140
+                && r.height() > 24 && r.height() < 140;
+    }
+
+    private static AccessibilityNodeInfo findSendButton(AccessibilityNodeInfo node) {
+        if (node == null) return null;
+        if (looksLikeSendControl(node)) {
+            CharSequence t = node.getText();
+            CharSequence d = node.getContentDescription();
+            String id = node.getViewIdResourceName() != null ? node.getViewIdResourceName() : "";
+            String label = ((t != null ? t : "") + " " + (d != null ? d : "") + " " + id)
+                    .toLowerCase(Locale.ROOT);
+            // Prefer explicitly labeled send over generic small icons at this stage.
+            if (label.contains("send") || label.contains("отправ") || label.contains("arrow")
+                    || label.contains("submit")) {
                 return AccessibilityNodeInfo.obtain(node);
             }
         }
@@ -477,6 +684,31 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
             }
         }
         return null;
+    }
+
+    private static AccessibilityNodeInfo findClickableSendIn(AccessibilityNodeInfo node) {
+        if (node == null) return null;
+        List<AccessibilityNodeInfo> all = new ArrayList<>();
+        collectClickables(node, all);
+        AccessibilityNodeInfo best = null;
+        for (AccessibilityNodeInfo c : all) {
+            if (!looksLikeSendControl(c)) continue;
+            CharSequence t = c.getText();
+            CharSequence d = c.getContentDescription();
+            String id = c.getViewIdResourceName() != null ? c.getViewIdResourceName() : "";
+            String label = ((t != null ? t : "") + " " + (d != null ? d : "") + " " + id)
+                    .toLowerCase(Locale.ROOT);
+            boolean labeled = label.contains("send") || label.contains("отправ")
+                    || label.contains("arrow") || label.contains("submit");
+            if (labeled) {
+                if (best != null) best.recycle();
+                best = AccessibilityNodeInfo.obtain(c);
+                break;
+            }
+            if (best == null) best = AccessibilityNodeInfo.obtain(c);
+        }
+        for (AccessibilityNodeInfo c : all) c.recycle();
+        return best;
     }
 
     private void scanAllWindows() {
@@ -611,9 +843,21 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
     }
 
     private static String extractAnswer(List<String> lines, String query) {
+        // Prefer text AFTER the latest echo of this query (newest AI reply in the chat).
+        int afterQuery = -1;
+        if (query != null && query.length() > 3) {
+            for (int i = 0; i < lines.size(); i++) {
+                if (isQueryEcho(cleanLine(lines.get(i)), query)) afterQuery = i;
+            }
+        }
+        List<String> slice = new ArrayList<>();
+        int startAt = afterQuery >= 0 ? afterQuery + 1 : 0;
+        for (int i = startAt; i < lines.size(); i++) slice.add(lines.get(i));
+        if (slice.isEmpty()) slice.addAll(lines);
+
         List<String> body = new ArrayList<>();
         boolean started = false;
-        for (String raw : lines) {
+        for (String raw : slice) {
             String s = cleanLine(raw);
             if (s.isEmpty()) continue;
             if (isSectionStop(s)) {
@@ -630,17 +874,42 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
             body.add(s);
             started = true;
         }
-        String bestPara = longestProseBlock(body);
-        String joined = joinBody(body);
-        if (bestPara.length() >= MIN_ANSWER_LEN) {
-            if (joined.length() > bestPara.length() + 80) {
-                return stripQueryPrefix(bestPara, query);
-            }
-            if (letterRatio(bestPara) >= letterRatio(joined) - 0.05f) {
-                return stripQueryPrefix(bestPara, query);
-            }
+        // Latest prose block in this slice (not the longest older one).
+        String latest = latestProseBlock(body);
+        if (latest.length() >= MIN_ANSWER_LEN) {
+            return stripQueryPrefix(latest, query);
         }
-        return stripQueryPrefix(joined, query);
+        String bestPara = longestProseBlock(body);
+        if (bestPara.length() >= MIN_ANSWER_LEN) {
+            return stripQueryPrefix(bestPara, query);
+        }
+        return stripQueryPrefix(joinBody(body), query);
+    }
+
+    /** Last contiguous prose run — newest AI answer in a sticky chat. */
+    private static String latestProseBlock(List<String> body) {
+        String latest = "";
+        StringBuilder cur = new StringBuilder();
+        for (String s : body) {
+            boolean breakHere = s.length() < 30 && !s.contains(".") && !s.contains(",")
+                    && !s.contains("!");
+            if (letterRatio(s) < 0.4f) breakHere = true;
+            if (breakHere) {
+                String block = cur.toString().trim();
+                if (block.length() >= MIN_ANSWER_LEN && letterRatio(block) >= 0.5f) {
+                    latest = block;
+                }
+                cur.setLength(0);
+                continue;
+            }
+            if (cur.length() > 0) cur.append(' ');
+            cur.append(s);
+        }
+        String block = cur.toString().trim();
+        if (block.length() >= MIN_ANSWER_LEN && letterRatio(block) >= 0.5f) {
+            latest = block;
+        }
+        return latest;
     }
 
     private static String finalizeAnswer(String text, String query) {

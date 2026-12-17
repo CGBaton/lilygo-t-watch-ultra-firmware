@@ -1297,10 +1297,27 @@ public class MainActivity extends AppCompatActivity {
      * Opens AI Mode at most once per session; subsequent asks reuse it.
      */
     private void ensureStickyAiChat() throws Exception {
+        // If the real AI composer is already on screen — never reopen a blank Mode page.
         if (ChromeAiAccessibilityService.hasChatInput()) {
             stickySessionArmed = true;
             return;
         }
+        if (stickySessionArmed) {
+            // Session was used before: just bring Chrome forward and wait for composer.
+            bringChromeToFront();
+            ChromeAiAccessibilityService.tryActivateAiModeUi();
+            long softDeadline = System.currentTimeMillis() + 8000;
+            while (System.currentTimeMillis() < softDeadline) {
+                if (ChromeAiAccessibilityService.hasChatInput()) return;
+                try { Thread.sleep(500); } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+                ChromeAiAccessibilityService.tryActivateAiModeUi();
+            }
+            // Fall through to open only if composer truly gone.
+        }
+
         ui.post(() -> setStatus("открываю Режим ИИ…"));
         ui.post(this::openChromeAiModeBlank);
         try { Thread.sleep(1800); } catch (InterruptedException ie) {
@@ -1485,20 +1502,32 @@ public class MainActivity extends AppCompatActivity {
             }
         });
 
-        // Open AI Mode once if composer missing; otherwise reuse sticky chat.
+        // Open AI Mode only if composer missing; reuse sticky chat otherwise.
         ensureStickyAiChat();
         bringChromeToFront();
 
         boolean typed = ChromeAiAccessibilityService.submitToOpenChat(query);
         if (!typed) {
-            // Composer lost (tab closed) — reopen once and retry.
+            // Retry in the same chat: refocus AI Mode UI, do NOT blank-reopen yet.
+            log("повтор ввода в тот же чат…");
+            bringChromeToFront();
+            ChromeAiAccessibilityService.tryActivateAiModeUi();
+            try { Thread.sleep(700); } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+            typed = ChromeAiAccessibilityService.submitToOpenChat(query);
+        }
+        if (!typed && !ChromeAiAccessibilityService.hasChatInput()) {
+            // Composer really gone — reopen once.
+            log("composer пропал — переоткрываю Режим ИИ");
             stickySessionArmed = false;
             ensureStickyAiChat();
             typed = ChromeAiAccessibilityService.submitToOpenChat(query);
         }
         if (!typed) {
-            throw new Exception("не удалось ввести вопрос в чат Режим ИИ");
+            throw new Exception("не удалось отправить вопрос в чат Режим ИИ");
         }
+        stickySessionArmed = true;
         ui.post(() -> setStatus("жду новый ответ в чате"));
         ChromeAiAccessibilityService.beginCapture(query);
 
