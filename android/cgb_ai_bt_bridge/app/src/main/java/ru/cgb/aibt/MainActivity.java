@@ -111,6 +111,8 @@ public class MainActivity extends AppCompatActivity {
     private static volatile boolean sChromeDelivered;
     private final AtomicInteger askBusy = new AtomicInteger(0);
     private volatile String pendingWatchQuery = null;
+    /** User opened one Chrome AI Mode chat and tapped «Готово — слушаю часы». */
+    private boolean stickySessionArmed;
 
     private TextView statusText;
     private TextView answerText;
@@ -206,6 +208,8 @@ public class MainActivity extends AppCompatActivity {
         btnSoftAp = findViewById(R.id.btnSoftAp);
         btnAsk = findViewById(R.id.btnAsk);
         Button btnOpenA11y = findViewById(R.id.btnOpenA11y);
+        Button btnOpenAiMode = findViewById(R.id.btnOpenAiMode);
+        Button btnSessionReady = findViewById(R.id.btnSessionReady);
         Button btnSendClip = findViewById(R.id.btnSendClip);
         Button btnOverlay = findViewById(R.id.btnOverlay);
         Button btnSaveKey = findViewById(R.id.btnSaveKey);
@@ -230,6 +234,12 @@ public class MainActivity extends AppCompatActivity {
         View.OnClickListener openA11y = v -> openAccessibilitySettings();
         if (btnOpenA11y != null) btnOpenA11y.setOnClickListener(openA11y);
         if (btnSaveKey != null) btnSaveKey.setOnClickListener(openA11y);
+        if (btnOpenAiMode != null) {
+            btnOpenAiMode.setOnClickListener(v -> openChromeAiModeOnce());
+        }
+        if (btnSessionReady != null) {
+            btnSessionReady.setOnClickListener(v -> armStickySession());
+        }
         if (btnSendClip != null) {
             btnSendClip.setOnClickListener(v -> sendClipboardToWatch("кнопка"));
         }
@@ -237,10 +247,13 @@ public class MainActivity extends AppCompatActivity {
             btnOverlay.setOnClickListener(v -> requestOverlayAndStartBridge());
         }
 
-        setStatus("Ожидание");
-        log("1) Включите службу CGB AI в спец. возможностях");
-        log("2) Или: копировать ответ в Chrome → «Отправить ответ на часы»");
-        log("SoftAP не для AI.");
+        stickySessionArmed = getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getBoolean("sticky_session", false);
+        setStatus(stickySessionArmed ? "готово — слушаю часы" : "открой Режим ИИ / агента в Chrome");
+        log("1) Включите службу CGB AI");
+        log("2) Откройте один чат Режим ИИ в Chrome");
+        log("3) Нажмите «Готово — слушаю часы»");
+        log("Вопросы с часов печатаются в этот же чат (без нового поиска).");
         ensureNotificationPermission();
         refreshA11yStatus();
         refreshDebugLine();
@@ -447,6 +460,7 @@ public class MainActivity extends AppCompatActivity {
         boolean overlay = Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(this);
         String line = "a11y=" + (a11y ? "ON" : "OFF")
                 + (alive ? "+live" : "")
+                + "  chat=" + (stickySessionArmed ? "READY" : "need")
                 + "  clip=" + lastClipLen
                 + "  ble=" + (connected ? (notifyReady ? "ready" : "gatt") : "off")
                 + "  send=" + lastBleSend
@@ -1237,8 +1251,59 @@ public class MainActivity extends AppCompatActivity {
             log("следующий Q из очереди: " + truncate(next, 60));
             enqueueWatchQuestion(next);
         } else {
-            ui.post(() -> setStatus(connected && notifyReady ? "BT OK — жду Q:" : "Ожидание"));
+            ui.post(() -> setStatus(stickySessionArmed
+                    ? (connected && notifyReady ? "готово — слушаю часы" : "готово · нет BLE")
+                    : "открой Режим ИИ / агента в Chrome"));
         }
+    }
+
+    private void openChromeAiModeOnce() {
+        stickySessionArmed = false;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("sticky_session", false).apply();
+        try {
+            // One blank AI Mode page — user confirms/starts the chat themselves.
+            String url = "https://www.google.com/search?udm=50&hl=ru";
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            String[] pkgs = {
+                    "com.android.chrome",
+                    "com.chrome.beta",
+                    "com.chrome.dev",
+                    "com.google.android.googlequicksearchbox"
+            };
+            boolean launched = false;
+            for (String pkg : pkgs) {
+                try {
+                    Intent p = new Intent(intent);
+                    p.setPackage(pkg);
+                    startActivity(p);
+                    launched = true;
+                    log("открыт Режим ИИ: " + pkg);
+                    break;
+                } catch (Exception ignored) {
+                }
+            }
+            if (!launched) startActivity(intent);
+            setStatus("открой Режим ИИ / агента в Chrome");
+            toast("Откройте чат ИИ, затем вернитесь и нажмите «Готово»");
+        } catch (Exception e) {
+            toast("Не удалось открыть Chrome");
+            log("open AI Mode: " + e.getMessage());
+        }
+    }
+
+    private void armStickySession() {
+        if (!isOurA11yEnabled()) {
+            toast("Сначала включите службу CGB AI");
+            setStatus("включите CGB AI в спец. возможностях");
+            return;
+        }
+        stickySessionArmed = true;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("sticky_session", true).apply();
+        setStatus("готово — слушаю часы");
+        log("sticky session: ON — вопросы идут в открытый чат Chrome");
+        toast("Готово — слушаю часы");
+        refreshDebugLine();
     }
 
     private void handleQuestion(String query) {
@@ -1368,54 +1433,61 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * Opens Google AI Mode in Chrome; AccessibilityService reads answer from UI tree
-     * and delivers it — no clipboard required.
+     * Sticky session: type into the already-open Chrome AI Mode chat (no new URL),
+     * wait for a new answer on screen, deliver over BLE.
      */
     private String askChromeAiMode(String query) throws Exception {
         ui.post(() -> {
             refreshA11yStatus();
-            setStatus("читаю экран Chrome");
-            answerText.setText("…читаю ответ на экране…");
-            log("Открываю Режим ИИ: " + truncate(query, 80));
-            if (!isOurA11yEnabled()) {
-                log("ВНИМАНИЕ: служба CGB AI выкл — авто-отправка невозможна");
-                setStatus("ошибка: включите CGB AI в спец. возможностях");
-            }
+            setStatus("пишу в чат Chrome…");
+            answerText.setText("…вопрос в открытый чат…");
+            log("В чат ИИ: " + truncate(query, 80));
         });
 
         if (!isOurA11yEnabled()) {
             throw new Exception("включите службу CGB AI в спец. возможностях");
+        }
+        if (!stickySessionArmed) {
+            throw new Exception(
+                    "откройте Режим ИИ в Chrome и нажмите «Готово — слушаю часы»");
         }
 
         sChromeAnswer = null;
         sChromeSource = null;
         sChromeDelivered = false;
         sChromeLatch = new CountDownLatch(1);
-        ChromeAiAccessibilityService.beginCapture(query);
+
         ui.post(() -> {
-            try {
-                ClipBridgeService.start(MainActivity.this);
-            } catch (Exception e) {
+            try { ClipBridgeService.start(MainActivity.this); } catch (Exception e) {
                 log("notif: " + e.getMessage());
             }
-            openChromeAiModeUrl(query);
         });
+
+        // Bring Chrome forward without a new search URL (reuse task).
+        bringChromeToFront();
+
+        boolean typed = ChromeAiAccessibilityService.submitToOpenChat(query);
+        if (!typed) {
+            throw new Exception(
+                    "не найден ввод чата ИИ — откройте Режим ИИ на переднем плане и повторите");
+        }
+        ui.post(() -> setStatus("жду новый ответ в чате"));
+        ChromeAiAccessibilityService.beginCapture(query);
 
         try {
             long deadline = System.currentTimeMillis() + CHROME_AI_WAIT_MS;
-            boolean ok = false;
             while (System.currentTimeMillis() < deadline) {
                 long left = deadline - System.currentTimeMillis();
                 CountDownLatch latch = sChromeLatch;
                 if (latch == null) break;
-                ok = latch.await(Math.min(2500, Math.max(200, left)), TimeUnit.MILLISECONDS);
+                boolean ok = latch.await(Math.min(2500, Math.max(200, left)), TimeUnit.MILLISECONDS);
                 if (ok || sChromeDelivered) break;
                 String best = ChromeAiAccessibilityService.getBestCandidate();
                 if (!TextUtils.isEmpty(best) && best.length() >= 40) {
                     final String snap = best;
-                    ui.post(() -> setStatus("читаю экран · " + snap.length() + " симв."));
+                    ui.post(() -> setStatus("читаю ответ · " + snap.length() + " симв."));
                 } else {
-                    ui.post(() -> setStatus("читаю экран Chrome"));
+                    ui.post(() -> setStatus("жду новый ответ в чате"));
                 }
             }
         } finally {
@@ -1438,50 +1510,38 @@ public class MainActivity extends AppCompatActivity {
         }
         if (TextUtils.isEmpty(ans)) {
             throw new Exception(
-                    "не удалось прочитать ответ с экрана — запасной путь: скопируйте и нажмите «Отправить ответ на часы»");
+                    "нет нового ответа в чате — проверьте Chrome ИИ на экране");
         }
         ui.post(() -> {
             setStatus("ответ пойман");
-            log("источник: " + (sChromeSource != null ? sChromeSource : "a11y") + " (без буфера)");
+            log("источник: sticky-chat");
         });
         return cleanupLlm(ans);
     }
 
-    /** Intent to Chrome / Google with AI Mode URL (udm=50). */
-    private void openChromeAiModeUrl(String query) {
-        try {
-            // Cache-buster forces a fresh AI Mode page for back-to-back asks.
-            String url = "https://www.google.com/search?udm=50&hl=ru&q="
-                    + URLEncoder.encode(query, "UTF-8")
-                    + "&cgb=" + System.currentTimeMillis();
-            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
-                    | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-            String[] pkgs = {
-                    "com.android.chrome",
-                    "com.chrome.beta",
-                    "com.chrome.dev",
-                    "com.google.android.googlequicksearchbox"
-            };
-            boolean launched = false;
-            for (String pkg : pkgs) {
-                try {
-                    Intent p = new Intent(intent);
-                    p.setPackage(pkg);
-                    startActivity(p);
-                    launched = true;
-                    log("открыто: " + pkg);
-                    break;
-                } catch (Exception ignored) {
-                    // try next
+    /** Bring Chrome / Google app forward without opening a new AI search URL. */
+    private void bringChromeToFront() {
+        String[] pkgs = {
+                "com.android.chrome",
+                "com.chrome.beta",
+                "com.chrome.dev",
+                "com.google.android.googlequicksearchbox"
+        };
+        for (String pkg : pkgs) {
+            try {
+                Intent launch = getPackageManager().getLaunchIntentForPackage(pkg);
+                if (launch == null) continue;
+                launch.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                        | Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                startActivity(launch);
+                log("на передний план: " + pkg);
+                try { Thread.sleep(600); } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
                 }
+                return;
+            } catch (Exception ignored) {
             }
-            if (!launched) {
-                startActivity(intent);
-                log("открыто: браузер по умолчанию");
-            }
-        } catch (Exception e) {
-            log("не удалось открыть Chrome ИИ: " + e.getMessage());
         }
     }
 

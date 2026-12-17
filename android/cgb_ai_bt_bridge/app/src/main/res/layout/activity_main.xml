@@ -79,15 +79,33 @@
             android:text="@string/btn_a11y"
             android:textColor="@color/cgb_btn_label_on_fill" />
 
-        <!-- Primary reliable path -->
         <androidx.appcompat.widget.AppCompatButton
-            android:id="@+id/btnSendClip"
+            android:id="@+id/btnOpenAiMode"
             style="@style/CgbButton"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:text="@string/btn_send_clip"
+            android:text="@string/btn_open_ai_mode"
             android:textColor="@color/cgb_btn_label_on_fill" />
+
+        <androidx.appcompat.widget.AppCompatButton
+            android:id="@+id/btnSessionReady"
+            style="@style/CgbButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="@string/btn_session_ready"
+            android:textColor="@color/cgb_btn_label_on_fill" />
+
+        <!-- Backup path -->
+        <androidx.appcompat.widget.AppCompatButton
+            android:id="@+id/btnSendClip"
+            style="@style/CgbButton.Outline"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="@string/btn_send_clip"
+            android:textColor="@color/cgb_btn_label_on_outline" />
 
         <androidx.appcompat.widget.AppCompatButton
             android:id="@+id/btnOverlay"

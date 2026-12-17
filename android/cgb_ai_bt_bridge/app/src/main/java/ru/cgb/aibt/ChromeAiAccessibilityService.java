@@ -2,7 +2,9 @@ package ru.cgb.aibt;
 
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.AccessibilityServiceInfo;
+import android.graphics.Rect;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.TextUtils;
@@ -15,28 +17,30 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 
 /**
- * Read Chrome AI Mode answer from the accessibility tree and deliver to
- * {@link MainActivity} for BLE A:. No clipboard. Ignores stale previous answers
- * so back-to-back asks work.
+ * Sticky Chrome AI Mode session: type watch questions into the already-open
+ * AI chat input, wait for a new answer, deliver to MainActivity for BLE A:.
+ * Does not open a new search URL per question.
  */
 public class ChromeAiAccessibilityService extends AccessibilityService {
 
     private static final long POLL_MS = 350;
-    private static final long STABLE_MS = 2600;
-    private static final long MIN_WAIT_MS = 3500;
+    private static final long STABLE_MS = 2800;
+    private static final long MIN_WAIT_MS = 4000;
     private static final int MIN_ANSWER_LEN = 50;
     private static final int MIN_EMIT_LEN = 55;
 
     private static final Pattern URL_RE = Pattern.compile(
             "(?i)\\b((https?://|www\\.)\\S+|\\S+\\.(com|ru|org|net|io|html)(/\\S*)?)");
     private static final Pattern CODE_RE = Pattern.compile(
-            "(?i)(<script|</?div|</?span|</?html|function\\s*\\(|\\{\\s*\"|javascript:|data:text|document\\.|window\\.|\\\\u00[0-9a-f]{2})");
+            "(?i)(<script|</?div|</?span|</?html|function\\s*\\(|\\{\\s*\"|javascript:|data:text|document\\.|window\\.)");
     private static final Pattern CITE_RE = Pattern.compile(
             "\\[\\d+\\]|[\\u00B9\\u00B2\\u00B3\\u2070-\\u2079]+");
 
@@ -66,6 +70,41 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         }
     };
 
+    /**
+     * Type {@code query} into the open Chrome AI Mode input and submit.
+     * Returns false if no editable field / send control found.
+     */
+    public static boolean submitToOpenChat(String query) {
+        ChromeAiAccessibilityService svc = sInstance;
+        if (svc == null || TextUtils.isEmpty(query)) return false;
+        final CountDownLatch done = new CountDownLatch(1);
+        final AtomicBoolean ok = new AtomicBoolean(false);
+        svc.pollHandler.post(() -> {
+            try {
+                // Snapshot current screen answer before we send a new question.
+                svc.scanAllWindows();
+                String snap = bestCandidate;
+                if (TextUtils.isEmpty(snap)) {
+                    // Force a raw extract for baseline even if score low.
+                    snap = lastEmitted.get();
+                }
+                if (!TextUtils.isEmpty(snap)) baselineAnswer.set(snap);
+                ok.set(svc.typeAndSubmit(query.trim()));
+            } catch (Exception e) {
+                ok.set(false);
+            } finally {
+                done.countDown();
+            }
+        });
+        try {
+            done.await(10, TimeUnit.SECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+        return ok.get();
+    }
+
     public static void beginCapture(String query) {
         pendingQuery.set(query != null ? query.trim() : "");
         bestCandidate = "";
@@ -75,27 +114,16 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         captureGen.incrementAndGet();
         captureStartedMs = System.currentTimeMillis();
         lastChangeMs = captureStartedMs;
-        // Snapshot previous answer so we do not re-emit it for the next ask.
-        baselineAnswer.set(lastEmitted.get() != null ? lastEmitted.get() : "");
+        if (TextUtils.isEmpty(baselineAnswer.get()) && !TextUtils.isEmpty(lastEmitted.get())) {
+            baselineAnswer.set(lastEmitted.get());
+        }
         capturing.set(true);
         ChromeAiAccessibilityService svc = sInstance;
         if (svc != null) {
             svc.pollHandler.removeCallbacks(svc.pollRunnable);
-            // Quick baseline scan, then poll for NEW content only.
-            svc.pollHandler.post(() -> {
-                if (!capturing.get()) return;
-                svc.scanAllWindows();
-                String snap = bestCandidate;
-                if (!TextUtils.isEmpty(snap)) {
-                    baselineAnswer.set(snap);
-                    bestCandidate = "";
-                    bestScore = 0;
-                    sawNewContent = false;
-                }
-            });
-            svc.pollHandler.postDelayed(svc.pollRunnable, 900);
+            svc.pollHandler.postDelayed(svc.pollRunnable, 700);
         }
-        MainActivity.onChromeCaptureProgress("читаю экран Chrome");
+        MainActivity.onChromeCaptureProgress("жду новый ответ в чате");
     }
 
     public static void endCapture() {
@@ -107,14 +135,12 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         }
     }
 
-    /** Call after BLE send so the next Q can start cleanly. */
     public static void resetForNextAsk() {
         endCapture();
         delivered.set(false);
         bestCandidate = "";
         bestScore = 0;
         sawNewContent = false;
-        // Keep lastEmitted as baseline for the next beginCapture.
     }
 
     public static boolean isCapturing() {
@@ -168,6 +194,190 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
 
     @Override
     public void onInterrupt() {
+    }
+
+    private boolean typeAndSubmit(String query) {
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null) {
+            // Try any Chrome window.
+            root = findChromeRoot();
+        }
+        if (root == null) return false;
+        try {
+            AccessibilityNodeInfo input = findChatInput(root);
+            if (input == null) return false;
+            try {
+                input.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+                input.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                Bundle args = new Bundle();
+                args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, query);
+                boolean set = input.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+                if (!set) {
+                    // Fallback: paste-like via clipboard is avoided; try focus + set again.
+                    input.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+                    set = input.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+                }
+                if (!set) return false;
+
+                // Prefer clicking Send; else IME Enter on the input.
+                boolean sent = clickSendNear(root) || clickSendNear(input);
+                if (!sent && Build.VERSION.SDK_INT >= 30) {
+                    sent = input.performAction(
+                            AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId());
+                }
+                if (!sent) {
+                    // Last resort: look for clickable parent send icon after set text.
+                    sent = clickSendNear(getRootInActiveWindow());
+                }
+                MainActivity.onChromeCaptureProgress(sent
+                        ? "вопрос отправлен в чат"
+                        : "текст введён — нажмите Отправить в Chrome");
+                return true; // text is in the field even if send click missed
+            } finally {
+                input.recycle();
+            }
+        } finally {
+            root.recycle();
+        }
+    }
+
+    private AccessibilityNodeInfo findChromeRoot() {
+        if (Build.VERSION.SDK_INT < 21) return null;
+        List<AccessibilityWindowInfo> windows = getWindows();
+        if (windows == null) return null;
+        for (AccessibilityWindowInfo w : windows) {
+            if (w == null) continue;
+            AccessibilityNodeInfo r = w.getRoot();
+            if (r == null) continue;
+            CharSequence pkg = r.getPackageName();
+            if (pkg != null && isGoogleUiPackage(pkg.toString())) return r;
+            r.recycle();
+        }
+        return null;
+    }
+
+    /** Prefer bottom-most editable field (chat composer). */
+    private AccessibilityNodeInfo findChatInput(AccessibilityNodeInfo root) {
+        List<AccessibilityNodeInfo> edits = new ArrayList<>();
+        collectEditables(root, edits);
+        if (edits.isEmpty()) return null;
+
+        AccessibilityNodeInfo best = null;
+        int bestBottom = -1;
+        int bestScore = -1;
+        for (AccessibilityNodeInfo n : edits) {
+            int sc = scoreInput(n);
+            Rect r = new Rect();
+            n.getBoundsInScreen(r);
+            int bottom = r.bottom;
+            if (sc > bestScore || (sc == bestScore && bottom > bestBottom)) {
+                if (best != null) best.recycle();
+                best = AccessibilityNodeInfo.obtain(n);
+                bestScore = sc;
+                bestBottom = bottom;
+            }
+        }
+        for (AccessibilityNodeInfo n : edits) n.recycle();
+        return best;
+    }
+
+    private static int scoreInput(AccessibilityNodeInfo n) {
+        int sc = 10;
+        if (n.isEditable()) sc += 20;
+        if (n.isFocused()) sc += 15;
+        CharSequence h = null;
+        if (Build.VERSION.SDK_INT >= 26) h = n.getHintText();
+        CharSequence t = n.getText();
+        CharSequence d = n.getContentDescription();
+        String blob = ((h != null ? h : "") + " " + (t != null ? t : "") + " "
+                + (d != null ? d : "")).toLowerCase(Locale.ROOT);
+        if (blob.contains("ask") || blob.contains("спрос") || blob.contains("сообщен")
+                || blob.contains("message") || blob.contains("prompt")
+                || blob.contains("ии") || blob.contains("ai") || blob.contains("писать")) {
+            sc += 25;
+        }
+        // Address bar / URL field — reject.
+        if (blob.contains("address") || blob.contains("url") || blob.contains("поиск google")
+                || blob.contains("search google") || blob.contains("omnibox")) {
+            sc -= 100;
+        }
+        Rect r = new Rect();
+        n.getBoundsInScreen(r);
+        // Prefer lower on screen (composer).
+        sc += Math.min(40, r.bottom / 40);
+        return sc;
+    }
+
+    private static void collectEditables(AccessibilityNodeInfo node, List<AccessibilityNodeInfo> out) {
+        if (node == null) return;
+        if (node.isEditable() || (node.getClassName() != null
+                && node.getClassName().toString().toLowerCase(Locale.ROOT).contains("edittext"))) {
+            out.add(AccessibilityNodeInfo.obtain(node));
+        }
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo c = node.getChild(i);
+            if (c == null) continue;
+            try {
+                collectEditables(c, out);
+            } finally {
+                c.recycle();
+            }
+        }
+    }
+
+    private boolean clickSendNear(AccessibilityNodeInfo root) {
+        if (root == null) return false;
+        AccessibilityNodeInfo send = findSendButton(root);
+        if (send == null) return false;
+        try {
+            AccessibilityNodeInfo clickable = send;
+            while (clickable != null && !clickable.isClickable()) {
+                AccessibilityNodeInfo p = clickable.getParent();
+                if (clickable != send) clickable.recycle();
+                clickable = p;
+            }
+            if (clickable != null && clickable.isClickable()) {
+                boolean ok = clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                if (clickable != send) clickable.recycle();
+                return ok;
+            }
+            return send.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+        } finally {
+            send.recycle();
+        }
+    }
+
+    private AccessibilityNodeInfo findSendButton(AccessibilityNodeInfo node) {
+        if (node == null) return null;
+        CharSequence t = node.getText();
+        CharSequence d = node.getContentDescription();
+        String label = ((t != null ? t : "") + " " + (d != null ? d : ""))
+                .toLowerCase(Locale.ROOT).trim();
+        if (label.equals("send") || label.equals("отправить") || label.equals("submit")
+                || label.contains("send message") || label.contains("отправить сообщ")
+                || label.equals("arrow forward") || label.contains("отправ")) {
+            return AccessibilityNodeInfo.obtain(node);
+        }
+        // Material send icon often has empty text but is clickable ImageButton near input.
+        if (node.isClickable() && node.getClassName() != null) {
+            String cls = node.getClassName().toString().toLowerCase(Locale.ROOT);
+            if ((cls.contains("imagebutton") || cls.contains("button"))
+                    && (label.contains("send") || label.contains("отправ")
+                    || label.contains("arrow"))) {
+                return AccessibilityNodeInfo.obtain(node);
+            }
+        }
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo c = node.getChild(i);
+            if (c == null) continue;
+            try {
+                AccessibilityNodeInfo found = findSendButton(c);
+                if (found != null) return found;
+            } finally {
+                c.recycle();
+            }
+        }
+        return null;
     }
 
     private void scanAllWindows() {
@@ -235,7 +445,6 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         String x = a.trim();
         String y = b.trim();
         if (x.equals(y)) return true;
-        // Same prefix = same stale answer still on screen.
         int n = Math.min(80, Math.min(x.length(), y.length()));
         if (n >= 40 && x.regionMatches(true, 0, y, 0, n)) return true;
         if (x.length() > 60 && y.length() > 60) {
@@ -291,7 +500,6 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
             String s = cleanLine(t.toString());
             if (!s.isEmpty() && seen.add(s)) lines.add(s);
         }
-        // Do NOT collect contentDescription for body — often buttons / chrome chrome.
         for (int i = 0; i < node.getChildCount(); i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child == null) continue;
@@ -306,7 +514,6 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
     private static String extractAnswer(List<String> lines, String query) {
         List<String> body = new ArrayList<>();
         boolean started = false;
-
         for (String raw : lines) {
             String s = cleanLine(raw);
             if (s.isEmpty()) continue;
@@ -321,20 +528,15 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
             if (looksLikeCodeOrHtml(s)) continue;
             if (isMostlyUrl(s)) continue;
             if (!started && s.length() < 22) continue;
-
             body.add(s);
             started = true;
         }
-
-        // Prefer the single largest prose block (true AI answer), not a mash of chips.
         String bestPara = longestProseBlock(body);
         String joined = joinBody(body);
         if (bestPara.length() >= MIN_ANSWER_LEN) {
-            // If joined is much larger, it likely glued sources/related — prefer paragraph.
             if (joined.length() > bestPara.length() + 80) {
                 return stripQueryPrefix(bestPara, query);
             }
-            // Prefer higher letter-ratio block.
             if (letterRatio(bestPara) >= letterRatio(joined) - 0.05f) {
                 return stripQueryPrefix(bestPara, query);
             }
@@ -348,7 +550,6 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         s = URL_RE.matcher(s).replaceAll(" ");
         s = CITE_RE.matcher(s).replaceAll("");
         s = s.replaceAll("(?i)\\b(https?|www)\\b", " ");
-        // Drop leftover code-ish fragments.
         String[] parts = s.split("\\s+");
         StringBuilder out = new StringBuilder();
         for (String p : parts) {
@@ -359,7 +560,6 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
             out.append(p);
         }
         s = out.toString().replaceAll("\\s{2,}", " ").trim();
-        // Trim trailing source crumbs.
         s = s.replaceAll("(?i)\\s*(источники|sources|related questions?)\\s*$", "").trim();
         if (looksLikeCodeOrHtml(s) || isMostlyUrl(s)) return "";
         if (letterRatio(s) < 0.45f && s.length() > 40) return "";
@@ -381,7 +581,6 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         return n;
     }
 
-    /** Longest run of prose lines (high letter ratio, not chips). */
     private static String longestProseBlock(List<String> body) {
         String best = "";
         StringBuilder cur = new StringBuilder();
@@ -439,8 +638,7 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
     }
 
     private static boolean isFollowUpChip(String s) {
-        if (s.length() > 90) return false;
-        return s.endsWith("?") && s.length() < 70;
+        return s.length() < 70 && s.endsWith("?");
     }
 
     private static boolean looksLikeSourceCard(String s) {
@@ -453,21 +651,15 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
                 return true;
             }
         }
-        // Citation chip like "1 Wikipedia"
-        if (s.length() < 40 && l.matches("^\\d+\\s+\\S.*")) return true;
-        return false;
+        return s.length() < 40 && l.matches("^\\d+\\s+\\S.*");
     }
 
     private static boolean isMostlyUrl(String s) {
         if (s == null || s.isEmpty()) return false;
         String l = s.toLowerCase(Locale.ROOT);
         if (l.startsWith("http://") || l.startsWith("https://") || l.startsWith("www.")) return true;
-        int urls = 0;
-        java.util.regex.Matcher m = URL_RE.matcher(s);
-        while (m.find()) urls++;
-        if (urls == 0) return false;
         String stripped = URL_RE.matcher(s).replaceAll("").trim();
-        return stripped.length() < s.length() / 3;
+        return stripped.length() < s.length() / 3 && URL_RE.matcher(s).find();
     }
 
     private static boolean looksLikeCodeOrHtml(String s) {
@@ -521,7 +713,6 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         score += Math.min(100, cyr / 2);
         if (candidate.contains(".") || candidate.contains("!") || candidate.contains("?")) score += 30;
         score -= countJunkTokens(candidate) * 30;
-        // Penalize many digits/URLs leftovers.
         if (URL_RE.matcher(candidate).find()) score -= 80;
         return Math.max(0, score);
     }
@@ -540,20 +731,13 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         if (s == null) return true;
         String l = s.toLowerCase(Locale.ROOT).trim();
         if (l.isEmpty()) return true;
-
         if (l.equals("google") || l.equals("search") || l.equals("поиск")
                 || l.equals("chrome") || l.equals("меню") || l.equals("menu")
                 || l.equals("ии") || l.equals("ai") || l.equals("все") || l.equals("all")) {
             return true;
         }
-        if (l.contains("ai mode") || l.contains("режим ии") || l.contains("режим ai")
-                || l.contains("режим іи")) {
-            return true;
-        }
-        if (l.contains("sign in") || l.contains("войти") || l.contains("аккаунт")
-                || l.contains("account")) {
-            return true;
-        }
+        if (l.contains("ai mode") || l.contains("режим ии") || l.contains("режим ai")) return true;
+        if (l.contains("sign in") || l.contains("войти") || l.contains("аккаунт")) return true;
         if (l.contains("tools") || l.contains("инструмент") || l.contains("фильтр")) return true;
         if (l.contains("all results") || l.contains("все результаты") || l.contains("изображен")
                 || l.contains("видео") || l.contains("новост") || l.contains("shopping")) {
@@ -561,10 +745,9 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         }
         if (l.contains("поделиться") || l.contains("share") || l.contains("копировать")
                 || l.contains("copy") || l.contains("слушать") || l.contains("listen")
-                || l.contains("ещё варианты") || l.contains("more options")
                 || l.contains("like") || l.contains("dislike") || l.contains("нравится")
-                || l.contains("не нравится") || l.contains("thumb")) {
-            return true;
+                || l.contains("не нравится") || l.contains("thumb") || l.contains("отправ")) {
+            return l.length() < 40;
         }
         if (l.contains("источник") || l.contains("sources") || l.contains("ссылк")) {
             return l.length() < 80;
@@ -573,20 +756,8 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
             return true;
         }
         if (l.startsWith("http://") || l.startsWith("https://") || l.startsWith("www.")) return true;
-        if (l.length() < 55 && (l.contains("cookie") || l.contains("принять")
-                || l.contains("privacy") || l.contains("конфиденц"))) {
-            return true;
-        }
         if (l.contains("google app") || l.contains("открыть в приложении")
-                || l.contains("open in app") || l.equals("новый чат") || l.equals("new chat")
-                || l.contains("clear chat") || l.contains("очистить")) {
-            return true;
-        }
-        if (l.equals("готово") || l.equals("done") || l.equals("отмена") || l.equals("cancel")) {
-            return true;
-        }
-        if (l.length() <= 14 && (l.equals("web") || l.equals("images") || l.equals("news")
-                || l.equals("maps") || l.equals("карты"))) {
+                || l.equals("новый чат") || l.equals("new chat")) {
             return true;
         }
         return false;
