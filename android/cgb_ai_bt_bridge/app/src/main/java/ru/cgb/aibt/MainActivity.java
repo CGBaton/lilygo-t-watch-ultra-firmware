@@ -109,6 +109,8 @@ public class MainActivity extends AppCompatActivity {
     private static volatile String sChromeAnswer;
     private static volatile String sChromeSource;
     private static volatile boolean sChromeDelivered;
+    private final AtomicInteger askBusy = new AtomicInteger(0);
+    private volatile String pendingWatchQuery = null;
 
     private TextView statusText;
     private TextView answerText;
@@ -1192,14 +1194,9 @@ public class MainActivity extends AppCompatActivity {
                 String line = qAcc.substring(0, nl).replace("\r", "");
                 qAcc.delete(0, nl + 1);
                 if (line.startsWith("Q:")) {
-                    String q = line.substring(2).trim();
-                    ui.post(() -> {
-                        log("Q: " + q);
-                        askEdit.setText(q);
-                        answerText.setText("…");
-                        setStatus("жду ответ Chrome");
-                    });
-                    handleQuestion(q);
+                    final String q = line.substring(2).trim();
+                    // Outside lock — keep GATT callback fast; allow back-to-back Q:.
+                    ui.post(() -> enqueueWatchQuestion(q));
                 }
             }
         }
@@ -1210,38 +1207,70 @@ public class MainActivity extends AppCompatActivity {
         return -1;
     }
 
+    /** Queue or start ask; never drop a later Q while one is in flight. */
+    private void enqueueWatchQuestion(String q) {
+        if (TextUtils.isEmpty(q)) return;
+        log("Q: " + q);
+        askEdit.setText(q);
+        answerText.setText("…");
+        setStatus("читаю экран Chrome");
+        if (!askBusy.compareAndSet(0, 1)) {
+            pendingWatchQuery = q;
+            log("Q в очереди (идёт предыдущий)");
+            setStatus("в очереди · " + truncate(q, 40));
+            return;
+        }
+        pendingWatchQuery = null;
+        handleQuestion(q);
+    }
+
+    private void finishAskAndPumpQueue() {
+        ChromeAiAccessibilityService.resetForNextAsk();
+        sChromeDelivered = false;
+        sChromeAnswer = null;
+        sChromeSource = null;
+        sChromeLatch = null;
+        askBusy.set(0);
+        String next = pendingWatchQuery;
+        pendingWatchQuery = null;
+        if (!TextUtils.isEmpty(next) && connected && notifyReady) {
+            log("следующий Q из очереди: " + truncate(next, 60));
+            enqueueWatchQuestion(next);
+        } else {
+            ui.post(() -> setStatus(connected && notifyReady ? "BT OK — жду Q:" : "Ожидание"));
+        }
+    }
+
     private void handleQuestion(String query) {
         net.execute(() -> {
             String answer = null;
             Exception last = null;
-            // One retry — covers brief Wi‑Fi DNS blips after BLE reconnect.
-            for (int attempt = 1; attempt <= 2; attempt++) {
-                final int a = attempt;
-                try {
-                    ui.post(() -> setStatus(a == 1 ? "жду ответ Chrome" : "повтор: жду ответ Chrome"));
-                    answer = askAi(query);
-                    if (!TextUtils.isEmpty(answer)) break;
-                    last = new Exception("пустой ответ Chrome ИИ");
-                } catch (Exception e) {
-                    last = e;
-                    final String em = e.getMessage();
-                    ui.post(() -> {
-                        log("ask try" + a + ": " + em);
-                        setStatus("ошибка: " + truncate(em, 64));
-                    });
-                    try { Thread.sleep(700); } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        break;
+            try {
+                for (int attempt = 1; attempt <= 2; attempt++) {
+                    final int a = attempt;
+                    try {
+                        ui.post(() -> setStatus(a == 1 ? "читаю экран Chrome" : "повтор: читаю экран"));
+                        answer = askAi(query);
+                        if (!TextUtils.isEmpty(answer)) break;
+                        last = new Exception("пустой ответ Chrome ИИ");
+                    } catch (Exception e) {
+                        last = e;
+                        final String em = e.getMessage();
+                        ui.post(() -> {
+                            log("ask try" + a + ": " + em);
+                            setStatus("ошибка: " + truncate(em, 64));
+                        });
+                        try { Thread.sleep(700); } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
                     }
                 }
-            }
-            try {
                 if (TextUtils.isEmpty(answer)) {
                     String msg = last != null && last.getMessage() != null
                             ? last.getMessage() : "нет ответа";
-                    // Short clear RU for the watch face
                     String watchErr = friendlyRuErr(msg);
-                    sendLine("E:" + sanitizeErr(watchErr) + "\n");
+                    try { sendLine("E:" + sanitizeErr(watchErr) + "\n"); } catch (Exception ignored) {}
                     ui.post(() -> {
                         setStatus("ошибка: не отправлено — " + truncate(msg, 72));
                         answerText.setText("Ошибка: " + msg);
@@ -1267,6 +1296,9 @@ public class MainActivity extends AppCompatActivity {
                     answerText.setText("Ошибка: " + msg);
                     log("E: " + msg);
                 });
+            } finally {
+                // Re-arm for next watch ask without BLE reconnect.
+                ui.post(this::finishAskAndPumpQueue);
             }
         });
     }
@@ -1369,27 +1401,32 @@ public class MainActivity extends AppCompatActivity {
             openChromeAiModeUrl(query);
         });
 
-        long deadline = System.currentTimeMillis() + CHROME_AI_WAIT_MS;
-        boolean ok = false;
-        while (System.currentTimeMillis() < deadline) {
-            long left = deadline - System.currentTimeMillis();
-            ok = sChromeLatch.await(Math.min(2500, Math.max(200, left)), TimeUnit.MILLISECONDS);
-            if (ok || sChromeDelivered) break;
-            String best = ChromeAiAccessibilityService.getBestCandidate();
-            if (!TextUtils.isEmpty(best) && best.length() >= 40) {
-                final String snap = best;
-                ui.post(() -> setStatus("читаю экран · " + snap.length() + " симв."));
-            } else {
-                ui.post(() -> setStatus("читаю экран Chrome"));
+        try {
+            long deadline = System.currentTimeMillis() + CHROME_AI_WAIT_MS;
+            boolean ok = false;
+            while (System.currentTimeMillis() < deadline) {
+                long left = deadline - System.currentTimeMillis();
+                CountDownLatch latch = sChromeLatch;
+                if (latch == null) break;
+                ok = latch.await(Math.min(2500, Math.max(200, left)), TimeUnit.MILLISECONDS);
+                if (ok || sChromeDelivered) break;
+                String best = ChromeAiAccessibilityService.getBestCandidate();
+                if (!TextUtils.isEmpty(best) && best.length() >= 40) {
+                    final String snap = best;
+                    ui.post(() -> setStatus("читаю экран · " + snap.length() + " симв."));
+                } else {
+                    ui.post(() -> setStatus("читаю экран Chrome"));
+                }
             }
+        } finally {
+            ChromeAiAccessibilityService.endCapture();
+            try { ClipBridgeService.stop(this); } catch (Exception ignored) {}
         }
-        ChromeAiAccessibilityService.endCapture();
-        try { ClipBridgeService.stop(this); } catch (Exception ignored) {}
 
         String ans = sChromeAnswer;
         if (TextUtils.isEmpty(ans)) {
             final String late = ChromeAiAccessibilityService.getBestCandidate();
-            if (!TextUtils.isEmpty(late) && late.length() >= 40) {
+            if (!TextUtils.isEmpty(late) && late.length() >= 50) {
                 ans = late;
                 sChromeSource = "a11y-late";
                 ui.post(() -> {
@@ -1413,10 +1450,13 @@ public class MainActivity extends AppCompatActivity {
     /** Intent to Chrome / Google with AI Mode URL (udm=50). */
     private void openChromeAiModeUrl(String query) {
         try {
+            // Cache-buster forces a fresh AI Mode page for back-to-back asks.
             String url = "https://www.google.com/search?udm=50&hl=ru&q="
-                    + URLEncoder.encode(query, "UTF-8");
+                    + URLEncoder.encode(query, "UTF-8")
+                    + "&cgb=" + System.currentTimeMillis();
             Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_CLEAR_TOP);
             String[] pkgs = {
                     "com.android.chrome",
                     "com.chrome.beta",

@@ -440,9 +440,12 @@ void AiApp::startAskBle(const char *query) {
         return;
     }
     if (_awaitingAnswer) {
-        snprintf(_status, sizeof(_status), "BUSY...");
-        _dirty = true;
-        return;
+        // Replace in-flight ask so back-to-back questions work without reconnect.
+        Serial.println("[AI] replace in-flight ask with new Q");
+        _awaitingAnswer = false;
+        _answerStarted = false;
+        _answer[0] = '\0';
+        _answerLen = 0;
     }
     if (!_bleConnected) {
         snprintf(_status, sizeof(_status), "BT WAIT");
