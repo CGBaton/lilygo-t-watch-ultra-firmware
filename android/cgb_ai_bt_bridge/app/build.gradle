@@ -10,8 +10,8 @@ android {
         applicationId "ru.cgb.aibt"
         minSdk 26
         targetSdk 34
-        versionCode 27
-        versionName "1.6.19"
+        versionCode 28
+        versionName "1.6.20"
     }
 
     // No dedicated release keystore on this machine — sign release with the

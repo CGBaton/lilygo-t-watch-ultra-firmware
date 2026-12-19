@@ -478,8 +478,8 @@ public class MainActivity extends AppCompatActivity {
                 (AccessibilityManager) getSystemService(Context.ACCESSIBILITY_SERVICE);
         // The service can stay in the enabled list while the master switch is off.
         // Capture cannot run until the switch is actually on and the service is bound.
-        if (master != null && !master.isEnabled()) return false;
         if (ChromeAiAccessibilityService.isServiceAlive()) return true;
+        if (master != null && !master.isEnabled()) return false;
         // 1) Secure setting component list
         String enabled = Settings.Secure.getString(
                 getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
