@@ -253,6 +253,10 @@ void EspApp::onExit(HardwareManager &hw, ThemeManager &themes) {
 
 bool EspApp::startEspNow() {
     if (_radioActive) return true;
+    if (!_radioAllowed) {
+        Serial.println("[ESP] ESP-NOW skipped — ESP-NOW OFF in PROCESSES");
+        return false;
+    }
 
     WiFi.persistent(false);
     WiFi.mode(WIFI_STA);

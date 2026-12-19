@@ -104,9 +104,12 @@ private:
     void leaveIdlePower();  // wake → restore CPU + BLE / app radios transparently
     void hideScreenOnly();  // DOWN button: panel off, current app keeps running
     void showHiddenScreen();
-    int processIndexForScreen(Screen s) const;
-    bool processAllowed(Screen s) const;
-    void stopDisabledProcess(uint8_t idx);
+    bool radioAllowed(uint8_t idx) const;
+    bool radioLive(uint8_t idx) const;
+    void stopRadioProcess(uint8_t idx);
+    void startRadioProcess(uint8_t idx);
+    void applyRadioAllowFlags();
+    void enforceDisabledRadios();
 
     HardwareManager &_hw;
     ThemeManager &_themes;

@@ -51,5 +51,5 @@ private:
     uint16_t _sleepTimeoutSec = 30;    // 0 = Never
     bool _hapticsEnabled      = false; // Tap haptics OFF by default to save battery
     int8_t _utcOffsetHours    = 10;    // Default UTC+10 (Vladivostok)
-    uint8_t _processMask      = 0xFF;  // bit i = process i enabled
+    uint8_t _processMask      = 0xFF;  // bit i = radio/wait process i allowed
 };

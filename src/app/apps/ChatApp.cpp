@@ -289,6 +289,10 @@ void ChatApp::enqueueRxFromTask(const uint8_t *mac, const uint8_t *data, int len
 
 bool ChatApp::startEspNow() {
     if (_radioActive) return true;
+    if (!_radioAllowed) {
+        Serial.println("[CHAT] ESP-NOW skipped — ESP-NOW OFF in PROCESSES");
+        return false;
+    }
 
     // Clean radio bring-up: WIFI_OFF first (Notes/AI SoftAP / prior STA can leave
     // the stack half-configured), then STA + ESP-NOW on channel 1.

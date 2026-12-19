@@ -41,6 +41,8 @@ public:
     bool blocksAutoSleep() const { return false; }
     bool isBusy() const { return _awaitingAnswer; }
     bool bleRunning() const { return _bleReady; }
+    void setBleWaitAllowed(bool allowed) { _bleWaitAllowed = allowed; }
+    void resumeBleIfAllowed(); // start BLE again if AI session is open
     bool bleConnected() const { return _bleConnected; }
     bool allowAdvertise() const { return _bleReady && !_displayAsleep && _aiSession; }
     bool wantsBleAfterWake() const { return _resumeBleOnWake; }
@@ -102,6 +104,7 @@ private:
     volatile bool _displayAsleep = false;
     bool     _resumeBleOnWake = false; // AI session was open before sleep → advertise on wake
     bool     _aiSession = false;       // true only while AI app is open (or AIBLE diag)
+    bool     _bleWaitAllowed = true;   // PROCESSES BLE WAIT toggle
 
     // RX line assembly (phone may fragment writes across BLE packets)
     static constexpr size_t RX_ACC_CAP = 1536;

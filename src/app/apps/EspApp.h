@@ -22,6 +22,8 @@ public:
 
     bool isTorchActive() const { return _remoteTorch; }
     bool isKeyboardOpen() const { return _view == View::KEYBOARD; }
+    bool isRadioActive() const { return _radioActive; }
+    void setRadioAllowed(bool allowed) { _radioAllowed = allowed; }
 
     // Serial diagnostic self-test (`ESPTEST`)
     void runSelfTest(HardwareManager &hw, ThemeManager &themes);
@@ -130,6 +132,7 @@ private:
 
     // Runtime state
     bool     _radioActive        = false;
+    bool     _radioAllowed       = true; // PROCESSES ESP-NOW toggle
     bool     _dirty              = true;
     View     _view               = View::DEVICES;
     uint8_t  _myMac[6]           = {};

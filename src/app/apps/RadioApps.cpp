@@ -249,6 +249,11 @@ void WifiApp::hardenStaRadio() {
 }
 
 void WifiApp::setEnabled(bool on) {
+    if (on && !_staAllowed) {
+        snprintf(_statusMsg, sizeof(_statusMsg), "WI-FI OFF IN PROCESSES");
+        Serial.println("[WIFI] start skipped — WI-FI OFF in PROCESSES");
+        return;
+    }
     if (on == _enabled) return;
     _enabled = on;
     if (on) {
@@ -1391,7 +1396,10 @@ void LoraApp::onEnter(HardwareManager &hw) {
     _kbOpen = false;
     if (_drv.isReady() && hw.isLoraPowered()) {
         const ModemPreset &mp = kModemPresets[_modemPreset];
-        if (_drv.powerOnAndInit(hw, _freqMhz, mp.bw, mp.sf, 14)) {
+        if (!_radioAllowed) {
+            _rxListening = false;
+            snprintf(_status, sizeof(_status), "LORA WAIT OFF IN PROCESSES");
+        } else if (_drv.powerOnAndInit(hw, _freqMhz, mp.bw, mp.sf, 14)) {
             _rxListening = true;
             _drv.startRxListen();
             snprintf(_status, sizeof(_status), "RX LIVE %.1fM", _freqMhz);
@@ -1416,7 +1424,7 @@ void LoraApp::onExit(HardwareManager &hw) {
 }
 
 void LoraApp::applyConfig(HardwareManager &hw) {
-    if (!_drv.isReady()) return;
+    if (!_radioAllowed || !_drv.isReady()) return;
     const ModemPreset &mp = kModemPresets[_modemPreset];
     if (_drv.powerOnAndInit(hw, _freqMhz, mp.bw, mp.sf, 14)) {
         _rxListening = true;
@@ -1445,6 +1453,10 @@ void LoraApp::pushMsg(bool isTx, const WatchTime &wt, const char *text, float rs
 
 void LoraApp::sendMessage(HardwareManager &hw, const char *text) {
     if (!text || !*text) return;
+    if (!_radioAllowed) {
+        snprintf(_status, sizeof(_status), "LORA WAIT OFF IN PROCESSES");
+        return;
+    }
 
     const ModemPreset &mp = kModemPresets[_modemPreset];
     if (!_drv.isReady() || _drv.modem() != Sx1262Driver::Modem::LORA) {
@@ -1543,6 +1555,8 @@ bool LoraApp::handleTouch(const TouchEvent &ev, HardwareManager &hw) {
             _rxListening = false;
             _drv.powerOff(hw);
             snprintf(_status, sizeof(_status), "RADIO OFF");
+        } else if (!_radioAllowed) {
+            snprintf(_status, sizeof(_status), "LORA WAIT OFF IN PROCESSES");
         } else {
             const ModemPreset &mp = kModemPresets[_modemPreset];
             if (_drv.powerOnAndInit(hw, _freqMhz, mp.bw, mp.sf, 14)) {
@@ -1961,6 +1975,11 @@ void RfScanApp::onExit(HardwareManager &hw) {
 }
 
 void RfScanApp::startGen(HardwareManager &hw) {
+    if (!_radioAllowed) {
+        _genActive = false;
+        snprintf(_status, sizeof(_status), "RADIO RX OFF IN PROCESSES");
+        return;
+    }
     int8_t pwr = kTxPowers[_txPwrIdx];
     bool ok = false;
     if (_genMode == GenMode::FSK) {
@@ -2175,6 +2194,8 @@ bool RfScanApp::handleScanTouch(int x, int y, HardwareManager &hw) {
         if (_drv.isReady()) {
             _drv.powerOff(hw);
             snprintf(_status, sizeof(_status), "RADIO OFF");
+        } else if (!_radioAllowed) {
+            snprintf(_status, sizeof(_status), "RADIO RX OFF IN PROCESSES");
         } else {
             if (_drv.powerOnAndInit(hw, binFreq(0), 250.0f, 7, 10)) {
                 _drv.radio()->clearPacketReceivedAction();

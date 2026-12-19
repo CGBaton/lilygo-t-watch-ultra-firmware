@@ -49,14 +49,20 @@ static const WatchUI::LauncherItem kLauncherItems[9] = {
 static constexpr int kLauncherItemCount =
     static_cast<int>(sizeof(kLauncherItems) / sizeof(kLauncherItems[0]));
 
-// Settings → PROCESSES rows (bit index matches ThemeManager process mask)
-static const char *kProcessNames[8] = {
-    "CALC", "WI-FI", "CHAT", "LORA", "RADIO", "NOTES", "ESP", "AI"
+// Settings → PROCESSES: battery-draining radios / waits (bit = ThemeManager mask)
+enum RadioProc : uint8_t {
+    RP_BLE = 0,
+    RP_WIFI,
+    RP_SOFTAP,
+    RP_ESPNOW,
+    RP_LORA,
+    RP_RADIO,
+    RP_GPS,
+    RP_IMU,
+    RP_COUNT
 };
-static const WatchUI::Screen kProcessScreens[8] = {
-    WatchUI::Screen::APP_CALC, WatchUI::Screen::APP_WIFI, WatchUI::Screen::APP_CHAT,
-    WatchUI::Screen::APP_LORA, WatchUI::Screen::APP_RFSCAN, WatchUI::Screen::APP_NOTES,
-    WatchUI::Screen::APP_ESP, WatchUI::Screen::APP_AI
+static const char *kRadioProcNames[RP_COUNT] = {
+    "BLE WAIT", "WI-FI", "SOFTAP", "ESP-NOW", "LORA WAIT", "RADIO RX", "GPS", "IMU"
 };
 
 static const char *screenName(WatchUI::Screen s) {
@@ -95,6 +101,7 @@ void WatchUI::begin() {
     _hw.display().setBrightness(_themes.brightness());
     _screen = Screen::WATCHFACE;
     _dirty  = true;
+    applyRadioAllowFlags();
     resetInactivityTimer();
 }
 
@@ -108,40 +115,116 @@ bool WatchUI::isSettingsSubScreen(Screen s) const {
            s == Screen::SD_MEMORY || s == Screen::PROCESSES;
 }
 
-int WatchUI::processIndexForScreen(Screen s) const {
-    for (int i = 0; i < 8; ++i) {
-        if (kProcessScreens[i] == s) return i;
-    }
-    return -1;
+bool WatchUI::radioAllowed(uint8_t idx) const {
+    return _themes.processEnabled(idx);
 }
 
-bool WatchUI::processAllowed(Screen s) const {
-    int idx = processIndexForScreen(s);
-    if (idx < 0) return true;
-    return _themes.processEnabled(static_cast<uint8_t>(idx));
+bool WatchUI::radioLive(uint8_t idx) const {
+    switch (idx) {
+        case RP_BLE:    return _aiApp.bleRunning();
+        case RP_WIFI:   return _wifiApp.isEnabled();
+        case RP_SOFTAP: return _notesApp.isPortalRunning();
+        case RP_ESPNOW: return _chatApp.isRadioActive() || _espApp.isRadioActive();
+        case RP_LORA:   return _loraApp.isRadioActive();
+        case RP_RADIO:  return _screen == Screen::APP_RFSCAN &&
+                               (_rfScanApp.isRadioActive() || _hw.isLoraPowered());
+        case RP_GPS:    return _hw.isGpsPowered();
+        case RP_IMU:    return _hw.isSensorPowered();
+        default:        return false;
+    }
 }
 
-void WatchUI::stopDisabledProcess(uint8_t idx) {
-    if (idx >= 8) return;
-    Screen target = kProcessScreens[idx];
-    if (_screen == target) {
-        switchScreen(Screen::APPS_GRID);
-        return;
+void WatchUI::stopRadioProcess(uint8_t idx) {
+    switch (idx) {
+        case RP_BLE:
+            _aiApp.stopAllRadios();
+            Serial.println("[PROC] BLE wait/advertise OFF");
+            break;
+        case RP_WIFI:
+            _wifiApp.onExit();
+            Serial.println("[PROC] WI-FI OFF");
+            break;
+        case RP_SOFTAP:
+            if (_notesApp.isPortalRunning()) _notesApp.stopSoftAp();
+            Serial.println("[PROC] SOFTAP OFF");
+            break;
+        case RP_ESPNOW:
+            if (_chatApp.isRadioActive()) _chatApp.onExit(_hw);
+            if (_espApp.isRadioActive()) _espApp.onExit(_hw, _themes);
+            Serial.println("[PROC] ESP-NOW OFF");
+            break;
+        case RP_LORA:
+            _loraApp.onExit(_hw);
+            Serial.println("[PROC] LORA wait OFF");
+            break;
+        case RP_RADIO:
+            _rfScanApp.onExit(_hw);
+            _hw.setLoraPower(false);
+            Serial.println("[PROC] RADIO RX OFF");
+            break;
+        case RP_GPS:
+            _hw.setGpsPower(false);
+            Serial.println("[PROC] GPS OFF");
+            break;
+        case RP_IMU:
+            _hw.setSensorPower(false);
+            Serial.println("[PROC] IMU OFF");
+            break;
+        default:
+            break;
     }
-    if (target == Screen::APP_WIFI) {
-        _wifiApp.onExit();
-    } else if (target == Screen::APP_CHAT) {
-        _chatApp.onExit(_hw);
-    } else if (target == Screen::APP_ESP) {
-        _espApp.onExit(_hw, _themes);
-    } else if (target == Screen::APP_LORA) {
-        _loraApp.onExit(_hw);
-    } else if (target == Screen::APP_RFSCAN) {
-        _rfScanApp.onExit(_hw);
-    } else if (target == Screen::APP_NOTES) {
-        _notesApp.onExit(_hw);
-    } else if (target == Screen::APP_AI) {
-        _aiApp.stopAllRadios();
+}
+
+void WatchUI::startRadioProcess(uint8_t idx) {
+    // ON only re-allows the radio. Restart it if the matching app is open now.
+    switch (idx) {
+        case RP_BLE:
+            if (_screen == Screen::APP_AI) _aiApp.resumeBleIfAllowed();
+            break;
+        case RP_WIFI:
+            if (_screen == Screen::APP_WIFI) _wifiApp.ensureOnAndScan();
+            break;
+        case RP_SOFTAP:
+            break; // SoftAP starts only from NOTES AP tap
+        case RP_ESPNOW:
+            if (_screen == Screen::APP_CHAT) {
+                SdManager::instance().releaseForRadio(_hw);
+                _chatApp.onEnter(_hw);
+            } else if (_screen == Screen::APP_ESP) {
+                SdManager::instance().releaseForRadio(_hw);
+                _espApp.onEnter(_hw, _themes);
+            }
+            break;
+        case RP_LORA:
+            if (_screen == Screen::APP_LORA) _loraApp.onEnter(_hw);
+            break;
+        case RP_RADIO:
+            if (_screen == Screen::APP_RFSCAN) _rfScanApp.onEnter(_hw);
+            break;
+        case RP_GPS:
+            break; // GPS starts only when an app asks
+        case RP_IMU:
+            break;
+        default:
+            break;
+    }
+}
+
+void WatchUI::applyRadioAllowFlags() {
+    _aiApp.setBleWaitAllowed(radioAllowed(RP_BLE));
+    _wifiApp.setStaAllowed(radioAllowed(RP_WIFI));
+    _notesApp.setSoftApAllowed(radioAllowed(RP_SOFTAP));
+    _chatApp.setRadioAllowed(radioAllowed(RP_ESPNOW));
+    _espApp.setRadioAllowed(radioAllowed(RP_ESPNOW));
+    _loraApp.setRadioAllowed(radioAllowed(RP_LORA));
+    _rfScanApp.setRadioAllowed(radioAllowed(RP_RADIO));
+}
+
+void WatchUI::enforceDisabledRadios() {
+    for (uint8_t i = 0; i < RP_COUNT; ++i) {
+        if (!radioAllowed(i) && radioLive(i)) {
+            stopRadioProcess(i);
+        }
     }
 }
 
@@ -218,11 +301,13 @@ void WatchUI::leaveIdlePower() {
         _savedCpuMhz = 0;
     }
 
-    // BLE only if the user was in the AI app; chat text stays in RAM.
-    _aiApp.onDisplayWake();
+    // BLE only if the user was in the AI app and BLE is allowed.
+    if (radioAllowed(RP_BLE)) {
+        _aiApp.onDisplayWake();
+    }
 
     // Transparent app radio restore — user stays on the same screen/chat.
-    if (_chatSuspendedForSleep && _screen == Screen::APP_CHAT) {
+    if (_chatSuspendedForSleep && _screen == Screen::APP_CHAT && radioAllowed(RP_ESPNOW)) {
         SdManager::instance().releaseForRadio(_hw);
         delay(40);
         yield();
@@ -231,7 +316,7 @@ void WatchUI::leaveIdlePower() {
     }
     _chatSuspendedForSleep = false;
 
-    if (_espSuspendedForSleep && _screen == Screen::APP_ESP) {
+    if (_espSuspendedForSleep && _screen == Screen::APP_ESP && radioAllowed(RP_ESPNOW)) {
         SdManager::instance().releaseForRadio(_hw);
         delay(30);
         _espApp.onEnter(_hw, _themes);
@@ -239,7 +324,7 @@ void WatchUI::leaveIdlePower() {
     }
     _espSuspendedForSleep = false;
 
-    if (_rfSuspendedForSleep && _screen == Screen::APP_RFSCAN) {
+    if (_rfSuspendedForSleep && _screen == Screen::APP_RFSCAN && radioAllowed(RP_RADIO)) {
         SdManager::instance().releaseForRadio(_hw);
         _rfScanApp.onEnter(_hw);
         Serial.println("[PWR] wake: RFSCAN restored");
@@ -251,10 +336,6 @@ void WatchUI::leaveIdlePower() {
 
 void WatchUI::switchScreen(Screen next) {
     if (_screen != next) {
-        if (!processAllowed(next) && processIndexForScreen(next) >= 0) {
-            Serial.printf("[UI] process %s is OFF — launch blocked\n", screenName(next));
-            return;
-        }
         // Clean exit hooks
         if (_screen == Screen::APP_AI) {
             _aiApp.onExit();
@@ -320,6 +401,7 @@ void WatchUI::switchScreen(Screen next) {
 
 void WatchUI::update() {
     _hw.update();
+    applyRadioAllowFlags();
 
     const bool screenAsleep = _hw.isScreenAsleep();
     if (screenAsleep && !_wasScreenAsleep) {
@@ -369,6 +451,7 @@ void WatchUI::update() {
                 _dirty = true;
             }
         }
+        enforceDisabledRadios();
     }
 
     // Outer DOWN / user button (GPIO0): hide or show the panel only.
@@ -434,6 +517,7 @@ void WatchUI::update() {
             return;
         }
         handleTouch(ev);
+        enforceDisabledRadios();
     }
 
     // Hidden panel: keep apps/radios running. Auto-sleep stays paused so work is not cut.
@@ -478,7 +562,8 @@ void WatchUI::update() {
             s_sdUiMs = nowUi;
             _dirty = true;
         }
-    } else if (_screen == Screen::SYSTEM || _screen == Screen::SETTINGS_MENU || _screen == Screen::APPS_GRID) {
+    } else if (_screen == Screen::SYSTEM || _screen == Screen::SETTINGS_MENU ||
+               _screen == Screen::APPS_GRID || _screen == Screen::PROCESSES) {
         if (static_cast<int32_t>(renderNow - _lastRenderMs) >= 1000) {
             _dirty = true;
         }
@@ -585,10 +670,6 @@ void WatchUI::handleAppsGridTouch(const TouchEvent &ev) {
         int ty = kGridStartY + row * kGridRowPitch;
         Rect hit = {tx - 4, ty - 4, kGridTileSize + 8, kGridTileSize + 24};
         if (hit.contains(ev.x, ev.y)) {
-            if (!processAllowed(kLauncherItems[i].target) &&
-                processIndexForScreen(kLauncherItems[i].target) >= 0) {
-                return;
-            }
             switchScreen(kLauncherItems[i].target);
             return;
         }
@@ -914,8 +995,11 @@ void WatchUI::handleProcessesTouch(const TouchEvent &ev) {
         if (!row.contains(ev.x, ev.y)) continue;
         bool on = _themes.processEnabled(static_cast<uint8_t>(i));
         _themes.setProcessEnabled(static_cast<uint8_t>(i), !on);
+        applyRadioAllowFlags();
         if (on) {
-            stopDisabledProcess(static_cast<uint8_t>(i));
+            stopRadioProcess(static_cast<uint8_t>(i));
+        } else {
+            startRadioProcess(static_cast<uint8_t>(i));
         }
         _dirty = true;
         return;
@@ -1301,26 +1385,22 @@ void WatchUI::renderAppsGrid(Canvas &c) {
         int ty  = kGridStartY + row * kGridRowPitch;
 
         // Subtle live indicator dot on active radios/timer
-        bool allowed = processAllowed(item.target);
-        bool activeBadge = allowed && (
-                           (item.target == Screen::APP_WIFI && _wifiApp.isEnabled()) ||
+        bool activeBadge = (item.target == Screen::APP_WIFI && _wifiApp.isEnabled()) ||
                            (item.target == Screen::APP_LORA && _hw.isLoraPowered()) ||
-                           (item.target == Screen::APP_NOTES && _notesApp.isPortalRunning()));
-        uint16_t tileFg = allowed ? cPrimary : cDim;
-        uint16_t tileBd = allowed ? (activeBadge ? cPrimary : cBorder) : cDim;
+                           (item.target == Screen::APP_NOTES && _notesApp.isPortalRunning());
 
         c.fillChamferRect(tx, ty, kGridTileSize, kGridTileSize, 15, cSurface);
-        c.drawChamferRect(tx, ty, kGridTileSize, kGridTileSize, 15, activeBadge ? 3 : 2, tileBd);
+        c.drawChamferRect(tx, ty, kGridTileSize, kGridTileSize, 15, activeBadge ? 3 : 2, activeBadge ? cPrimary : cBorder);
 
-        c.fillRect(tx + 28, ty + 7, kGridTileSize - 56, 3, tileBd);
+        c.fillRect(tx + 28, ty + 7, kGridTileSize - 56, 3, activeBadge ? cPrimary : cBorder);
 
         drawLauncherIcon(c, item.icon,
                          tx + kGridTileSize / 2,
                          ty + kGridTileSize / 2 + 2,
-                         26, tileFg, cSurface);
+                         26, cPrimary, cSurface);
 
         c.drawTextCentered(tx + kGridTileSize / 2, ty + kGridTileSize + 7,
-                           allowed ? item.label : "OFF", 2, allowed ? cMid : cDim, 1);
+                           item.label, 2, cMid, 1);
     }
 
     const int cx = c.width() / 2;
@@ -1372,11 +1452,11 @@ void WatchUI::renderSettingsMenu(Canvas &c) {
         snprintf(sub5, sizeof(sub5), "INFO  REPLAY INTRO  REBOOT");
     }
 
-    int onCount = 0;
-    for (uint8_t i = 0; i < 8; ++i) {
-        if (_themes.processEnabled(i)) onCount++;
+    int liveCount = 0;
+    for (uint8_t i = 0; i < RP_COUNT; ++i) {
+        if (radioLive(i)) liveCount++;
     }
-    snprintf(subProc, sizeof(subProc), "%d/8 RUNNING  TOGGLE EACH", onCount);
+    snprintf(subProc, sizeof(subProc), "%d LIVE RADIOS  TOGGLE", liveCount);
 
     const char *titles[6] = {
         "COLOR THEME", "DISPLAY & POWER", "TIME & DATE",
@@ -1714,16 +1794,14 @@ void WatchUI::renderProcesses(Canvas &c) {
     const int gapY = 4;
     const int startY = 84;
 
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < RP_COUNT; ++i) {
         int y = startY + i * (rowH + gapY);
         bool on = _themes.processEnabled(static_cast<uint8_t>(i));
-        bool live = (_screen == kProcessScreens[i]);
+        bool live = radioLive(static_cast<uint8_t>(i));
         c.fillChamferRect(rowX, y, rowW, rowH, 10, cSurface);
         c.drawChamferRect(rowX, y, rowW, rowH, 10, live ? 3 : 2, on ? cBorder : cDim);
-        c.drawText(rowX + 16, y + 14, kProcessNames[i], 2, on ? cPrimary : cDim, 1);
-        if (live) {
-            c.drawText(rowX + 120, y + 14, "OPEN", 2, cMid, 1);
-        }
+        c.drawText(rowX + 16, y + 14, kRadioProcNames[i], 2, on ? cPrimary : cDim, 1);
+        c.drawText(rowX + 148, y + 14, live ? "LIVE" : "IDLE", 2, live ? cPrimary : cMid, 1);
 
         const int tx = rowX + rowW - 86;
         const int ty = y + 8;

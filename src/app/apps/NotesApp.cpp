@@ -977,6 +977,10 @@ void NotesApp::utf8Append(char *buf, size_t &len, size_t cap, const char *utf8St
 
 bool NotesApp::startPortal() {
     if (_portalActive) return true;
+    if (!_softApAllowed) {
+        Serial.println("[NOTES] SoftAP skipped — SOFTAP OFF in PROCESSES");
+        return false;
+    }
 
     WiFi.disconnect(true);
     WiFi.mode(WIFI_AP);

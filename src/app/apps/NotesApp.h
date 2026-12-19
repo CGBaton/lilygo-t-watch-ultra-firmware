@@ -64,6 +64,9 @@ public:
     }
 
     bool isPortalRunning() const { return _portalActive; }
+    bool startSoftAp() { return startPortal(); }
+    void stopSoftAp() { stopPortal(); }
+    void setSoftApAllowed(bool allowed) { _softApAllowed = allowed; }
     bool isListLoading() const { return _loadPhase != LoadPhase::READY; }
     int noteCount() const { return _noteCount; }
     float freeMB() const { return _freeMB; }
@@ -226,6 +229,7 @@ private:
 
     // Wi-Fi AP + Captive Portal
     bool _portalActive       = false;
+    bool _softApAllowed      = true; // PROCESSES SOFTAP toggle
     DNSServer _dns;
     WebServer _web{80};
     int _lastClientCount     = -1;

@@ -25,6 +25,7 @@ public:
     void render(Canvas &c, const ColorTheme &theme, const ThemeManager &themes);
 
     bool isEnabled() const      { return _enabled; }
+    void setStaAllowed(bool allowed) { _staAllowed = allowed; }
     bool isKeyboardOpen() const { return _kbOpen || _html.keyboardOpen(); }
     bool isHtmlControlOpen() const { return _html.active(); }
     bool isOverlayOpen() const { return isKeyboardOpen() || isHtmlControlOpen(); }
@@ -64,6 +65,7 @@ private:
     void renderKeyboard(Canvas &c, const ColorTheme &theme);
 
     bool _enabled = false;
+    bool _staAllowed = true; // PROCESSES WI-FI toggle
     bool _scanning = false;
     bool _connecting = false;
     bool _ntpSyncing = false;
@@ -201,6 +203,7 @@ public:
 
     bool isKeyboardOpen() const { return _kbOpen; }
     bool isRadioActive() const { return _rxListening; }
+    void setRadioAllowed(bool allowed) { _radioAllowed = allowed; }
 
 private:
     struct ChatMsg {
@@ -221,6 +224,7 @@ private:
 
     Sx1262Driver &_drv;
     bool _rxListening = false;
+    bool _radioAllowed = true; // PROCESSES LORA WAIT toggle
     float _freqMhz = 433.0f;
     uint8_t _modemPreset = 1; // 0=SF7/125, 1=SF9/125, 2=SF11/125, 3=SF7/250, 4=SF12/125
     uint32_t _txCount = 0;
@@ -263,6 +267,9 @@ public:
     bool handleTouch(const TouchEvent &ev, HardwareManager &hw);
     void render(Canvas &c, const ColorTheme &theme);
 
+    bool isRadioActive() const { return _drv.isReady(); }
+    void setRadioAllowed(bool allowed) { _radioAllowed = allowed; }
+
 private:
     void resetBins();
     float binFreq(int idx) const;
@@ -283,6 +290,7 @@ private:
     static constexpr int BIN_COUNT = 32;
     uint8_t _band = 0; // 0=433, 1=868, 2=915
     bool _paused = false;
+    bool _radioAllowed = true; // PROCESSES RADIO RX toggle
     int _curBin = 0;
     float _curRssi[BIN_COUNT];
     float _peakRssi[BIN_COUNT];

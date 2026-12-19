@@ -23,6 +23,8 @@ public:
 
     // Serial diagnostic self-test (`CHATTEST`)
     void runSelfTest();
+    bool isRadioActive() const { return _radioActive; }
+    void setRadioAllowed(bool allowed) { _radioAllowed = allowed; }
 
 private:
     enum class View : uint8_t {
@@ -144,6 +146,7 @@ private:
 
     // Runtime state
     bool     _radioActive       = false;
+    bool     _radioAllowed      = true; // PROCESSES ESP-NOW toggle
     bool     _dirty             = true;
     bool     _fsLoaded          = false;
     View     _view              = View::PEERS;

@@ -248,9 +248,17 @@ void AiApp::refreshBtStatus() {
     }
 }
 
+void AiApp::resumeBleIfAllowed() {
+    if (_aiSession && !_displayAsleep) startBle();
+}
+
 void AiApp::startBle() {
     if (!_aiSession) {
         Serial.println("[AI] startBle skipped — AI app not open");
+        return;
+    }
+    if (!_bleWaitAllowed) {
+        Serial.println("[AI] startBle skipped — BLE WAIT OFF in PROCESSES");
         return;
     }
     g_ai = this;

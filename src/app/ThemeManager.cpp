@@ -34,7 +34,9 @@ void ThemeManager::begin() {
         _brightness      = prefs.getUChar("bright", 220);
         _sleepTimeoutSec = prefs.getUShort("sleep", 30);
         _utcOffsetHours  = prefs.getChar("tz_hr", 10);
-        _processMask     = prefs.getUChar("procs", 0xFF);
+        // Radio/wait mask (BLE, Wi-Fi, SoftAP, ESP-NOW, LoRa, RADIO, GPS, IMU).
+        // Ignore the old app-tile "procs" key so CALC/NOTES bits are not reused.
+        _processMask     = prefs.getUChar("radios", 0xFF);
         if (ver < kCfgSchemaVer) {
             _hapticsEnabled = false; // Override any old saved true -> OFF
             needsMigrationSave = true;
@@ -66,7 +68,7 @@ void ThemeManager::save() {
         prefs.putUShort("sleep", _sleepTimeoutSec);
         prefs.putBool("haptic", _hapticsEnabled);
         prefs.putChar("tz_hr", _utcOffsetHours);
-        prefs.putUChar("procs", _processMask);
+        prefs.putUChar("radios", _processMask);
         prefs.end();
     }
 }
