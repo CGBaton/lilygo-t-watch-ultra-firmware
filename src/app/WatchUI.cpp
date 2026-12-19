@@ -49,6 +49,16 @@ static const WatchUI::LauncherItem kLauncherItems[9] = {
 static constexpr int kLauncherItemCount =
     static_cast<int>(sizeof(kLauncherItems) / sizeof(kLauncherItems[0]));
 
+// Settings → PROCESSES rows (bit index matches ThemeManager process mask)
+static const char *kProcessNames[8] = {
+    "CALC", "WI-FI", "CHAT", "LORA", "RADIO", "NOTES", "ESP", "AI"
+};
+static const WatchUI::Screen kProcessScreens[8] = {
+    WatchUI::Screen::APP_CALC, WatchUI::Screen::APP_WIFI, WatchUI::Screen::APP_CHAT,
+    WatchUI::Screen::APP_LORA, WatchUI::Screen::APP_RFSCAN, WatchUI::Screen::APP_NOTES,
+    WatchUI::Screen::APP_ESP, WatchUI::Screen::APP_AI
+};
+
 static const char *screenName(WatchUI::Screen s) {
     switch (s) {
         case WatchUI::Screen::WATCHFACE:     return "WATCHFACE";
@@ -59,6 +69,7 @@ static const char *screenName(WatchUI::Screen s) {
         case WatchUI::Screen::DATETIME:      return "DATETIME";
         case WatchUI::Screen::SYSTEM:        return "SYSTEM";
         case WatchUI::Screen::SD_MEMORY:     return "SD_MEMORY";
+        case WatchUI::Screen::PROCESSES:     return "PROCESSES";
         case WatchUI::Screen::APP_CALC:      return "CALC";
         case WatchUI::Screen::APP_WIFI:      return "WI-FI";
         case WatchUI::Screen::APP_CHAT:      return "CHAT";
@@ -94,7 +105,58 @@ void WatchUI::resetInactivityTimer() {
 bool WatchUI::isSettingsSubScreen(Screen s) const {
     return s == Screen::THEME || s == Screen::DISPLAY_PWR ||
            s == Screen::DATETIME || s == Screen::SYSTEM ||
-           s == Screen::SD_MEMORY;
+           s == Screen::SD_MEMORY || s == Screen::PROCESSES;
+}
+
+int WatchUI::processIndexForScreen(Screen s) const {
+    for (int i = 0; i < 8; ++i) {
+        if (kProcessScreens[i] == s) return i;
+    }
+    return -1;
+}
+
+bool WatchUI::processAllowed(Screen s) const {
+    int idx = processIndexForScreen(s);
+    if (idx < 0) return true;
+    return _themes.processEnabled(static_cast<uint8_t>(idx));
+}
+
+void WatchUI::stopDisabledProcess(uint8_t idx) {
+    if (idx >= 8) return;
+    Screen target = kProcessScreens[idx];
+    if (_screen == target) {
+        switchScreen(Screen::APPS_GRID);
+        return;
+    }
+    if (target == Screen::APP_WIFI) {
+        _wifiApp.onExit();
+    } else if (target == Screen::APP_CHAT) {
+        _chatApp.onExit(_hw);
+    } else if (target == Screen::APP_ESP) {
+        _espApp.onExit(_hw, _themes);
+    } else if (target == Screen::APP_LORA) {
+        _loraApp.onExit(_hw);
+    } else if (target == Screen::APP_RFSCAN) {
+        _rfScanApp.onExit(_hw);
+    } else if (target == Screen::APP_NOTES) {
+        _notesApp.onExit(_hw);
+    } else if (target == Screen::APP_AI) {
+        _aiApp.stopAllRadios();
+    }
+}
+
+void WatchUI::hideScreenOnly() {
+    if (_hw.isScreenAsleep() || _hw.isScreenHidden()) return;
+    Serial.println("[UI] DOWN: hide screen only (app state kept)");
+    _hw.hideScreen();
+}
+
+void WatchUI::showHiddenScreen() {
+    if (!_hw.isScreenHidden()) return;
+    _hw.showScreen(_themes.brightness());
+    resetInactivityTimer();
+    _dirty = true;
+    _hw.consumeTouchUntilRelease(220);
 }
 
 void WatchUI::enterIdlePower() {
@@ -189,6 +251,10 @@ void WatchUI::leaveIdlePower() {
 
 void WatchUI::switchScreen(Screen next) {
     if (_screen != next) {
+        if (!processAllowed(next) && processIndexForScreen(next) >= 0) {
+            Serial.printf("[UI] process %s is OFF — launch blocked\n", screenName(next));
+            return;
+        }
         // Clean exit hooks
         if (_screen == Screen::APP_AI) {
             _aiApp.onExit();
@@ -305,14 +371,35 @@ void WatchUI::update() {
         }
     }
 
-    // Handle physical BOOT button (GPIO0) or PMU Power Key short press
-    if (_hw.consumeWakeOrBackButton()) {
+    // Outer DOWN / user button (GPIO0): hide or show the panel only.
+    if (_hw.consumeDownButton()) {
         resetInactivityTimer();
         if (_hw.isScreenAsleep()) {
             _hw.wakeScreen(_themes.brightness());
             _dirty = true;
             return;
-        } else if (_screen == Screen::APPS_GRID) {
+        }
+        if (_hw.isScreenHidden()) {
+            showHiddenScreen();
+        } else {
+            hideScreenOnly();
+        }
+        return;
+    }
+
+    // Outer PWR short press: wake, or back / watchface full sleep (unchanged).
+    if (_hw.consumePwrButton()) {
+        resetInactivityTimer();
+        if (_hw.isScreenAsleep()) {
+            _hw.wakeScreen(_themes.brightness());
+            _dirty = true;
+            return;
+        }
+        if (_hw.isScreenHidden()) {
+            showHiddenScreen();
+            return;
+        }
+        if (_screen == Screen::APPS_GRID) {
             switchScreen(Screen::WATCHFACE);
         } else if (isSettingsSubScreen(_screen)) {
             switchScreen(Screen::SETTINGS_MENU);
@@ -338,7 +425,20 @@ void WatchUI::update() {
             }
             return;
         }
+        if (_hw.isScreenHidden()) {
+            if (ev.type == GestureType::TAP || ev.type == GestureType::SWIPE_UP ||
+                ev.type == GestureType::SWIPE_DOWN || ev.type == GestureType::SWIPE_LEFT ||
+                ev.type == GestureType::SWIPE_RIGHT) {
+                showHiddenScreen();
+            }
+            return;
+        }
         handleTouch(ev);
+    }
+
+    // Hidden panel: keep apps/radios running. Auto-sleep stays paused so work is not cut.
+    if (_hw.isScreenHidden()) {
+        return;
     }
 
     // Auto-sleep timeout (skip while NOTES portal or ESP remote torch active)
@@ -401,6 +501,7 @@ void WatchUI::handleTouch(const TouchEvent &ev) {
         case Screen::DATETIME:      handleDateTimeTouch(ev);      break;
         case Screen::SYSTEM:        handleSystemTouch(ev);        break;
         case Screen::SD_MEMORY:     handleSdMemoryTouch(ev);      break;
+        case Screen::PROCESSES:     handleProcessesTouch(ev);     break;
         case Screen::APP_CALC:
             if (_calcApp.handleTouch(ev, _hw)) switchScreen(Screen::APPS_GRID);
             else _dirty = true;
@@ -484,6 +585,10 @@ void WatchUI::handleAppsGridTouch(const TouchEvent &ev) {
         int ty = kGridStartY + row * kGridRowPitch;
         Rect hit = {tx - 4, ty - 4, kGridTileSize + 8, kGridTileSize + 24};
         if (hit.contains(ev.x, ev.y)) {
+            if (!processAllowed(kLauncherItems[i].target) &&
+                processIndexForScreen(kLauncherItems[i].target) >= 0) {
+                return;
+            }
             switchScreen(kLauncherItems[i].target);
             return;
         }
@@ -505,11 +610,11 @@ void WatchUI::handleSettingsMenuTouch(const TouchEvent &ev) {
 
     const int cardX  = 24;
     const int cardW  = 362;
-    const int cardH  = 68;
-    const int gapY   = 8;
-    const int startY = 92;
+    const int cardH  = 58;
+    const int gapY   = 6;
+    const int startY = 84;
 
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 6; ++i) {
         Rect card = {cardX, startY + i * (cardH + gapY), cardW, cardH};
         if (card.contains(ev.x, ev.y)) {
             switch (i) {
@@ -517,7 +622,8 @@ void WatchUI::handleSettingsMenuTouch(const TouchEvent &ev) {
                 case 1: switchScreen(Screen::DISPLAY_PWR); break;
                 case 2: switchScreen(Screen::DATETIME);    break;
                 case 3: switchScreen(Screen::SD_MEMORY);   break;
-                case 4: switchScreen(Screen::SYSTEM);      break;
+                case 4: switchScreen(Screen::PROCESSES);   break;
+                case 5: switchScreen(Screen::SYSTEM);      break;
             }
             return;
         }
@@ -785,6 +891,37 @@ void WatchUI::handleSdMemoryTouch(const TouchEvent &ev) {
     }
 }
 
+void WatchUI::handleProcessesTouch(const TouchEvent &ev) {
+    if (ev.type == GestureType::SWIPE_RIGHT) {
+        switchScreen(Screen::SETTINGS_MENU);
+        return;
+    }
+    if (ev.type != GestureType::TAP) return;
+
+    Rect backBtn = {12, 16, 110, 56};
+    if (backBtn.contains(ev.x, ev.y)) {
+        switchScreen(Screen::SETTINGS_MENU);
+        return;
+    }
+
+    const int rowX = 24;
+    const int rowW = 362;
+    const int rowH = 46;
+    const int gapY = 4;
+    const int startY = 84;
+    for (int i = 0; i < 8; ++i) {
+        Rect row = {rowX, startY + i * (rowH + gapY), rowW, rowH};
+        if (!row.contains(ev.x, ev.y)) continue;
+        bool on = _themes.processEnabled(static_cast<uint8_t>(i));
+        _themes.setProcessEnabled(static_cast<uint8_t>(i), !on);
+        if (on) {
+            stopDisabledProcess(static_cast<uint8_t>(i));
+        }
+        _dirty = true;
+        return;
+    }
+}
+
 void WatchUI::render() {
     DisplayCO5300 &disp = _hw.display();
     Canvas c(disp.frameBuffer(), disp.width(), disp.height());
@@ -812,6 +949,7 @@ void WatchUI::render() {
         case Screen::DATETIME:      renderDateTime(c);      break;
         case Screen::SYSTEM:        renderSystem(c);        break;
         case Screen::SD_MEMORY:     renderSdMemory(c);      break;
+        case Screen::PROCESSES:     renderProcesses(c);     break;
         case Screen::APP_CALC:
             _calcApp.render(c, theme);
             break;
@@ -1163,22 +1301,26 @@ void WatchUI::renderAppsGrid(Canvas &c) {
         int ty  = kGridStartY + row * kGridRowPitch;
 
         // Subtle live indicator dot on active radios/timer
-        bool activeBadge = (item.target == Screen::APP_WIFI && _wifiApp.isEnabled()) ||
+        bool allowed = processAllowed(item.target);
+        bool activeBadge = allowed && (
+                           (item.target == Screen::APP_WIFI && _wifiApp.isEnabled()) ||
                            (item.target == Screen::APP_LORA && _hw.isLoraPowered()) ||
-                           (item.target == Screen::APP_NOTES && _notesApp.isPortalRunning());
+                           (item.target == Screen::APP_NOTES && _notesApp.isPortalRunning()));
+        uint16_t tileFg = allowed ? cPrimary : cDim;
+        uint16_t tileBd = allowed ? (activeBadge ? cPrimary : cBorder) : cDim;
 
         c.fillChamferRect(tx, ty, kGridTileSize, kGridTileSize, 15, cSurface);
-        c.drawChamferRect(tx, ty, kGridTileSize, kGridTileSize, 15, activeBadge ? 3 : 2, activeBadge ? cPrimary : cBorder);
+        c.drawChamferRect(tx, ty, kGridTileSize, kGridTileSize, 15, activeBadge ? 3 : 2, tileBd);
 
-        c.fillRect(tx + 28, ty + 7, kGridTileSize - 56, 3, activeBadge ? cPrimary : cBorder);
+        c.fillRect(tx + 28, ty + 7, kGridTileSize - 56, 3, tileBd);
 
         drawLauncherIcon(c, item.icon,
                          tx + kGridTileSize / 2,
                          ty + kGridTileSize / 2 + 2,
-                         26, cPrimary, cSurface);
+                         26, tileFg, cSurface);
 
         c.drawTextCentered(tx + kGridTileSize / 2, ty + kGridTileSize + 7,
-                           item.label, 2, cMid, 1);
+                           allowed ? item.label : "OFF", 2, allowed ? cMid : cDim, 1);
     }
 
     const int cx = c.width() / 2;
@@ -1199,7 +1341,7 @@ void WatchUI::renderSettingsMenu(Canvas &c) {
     const uint16_t cBorder  = Canvas::rgbScaled(theme.primary, 110);
     const uint16_t cSurface = Canvas::rgbScaled(theme.primary, 20);
 
-    char sub1[40], sub2[40], sub3[40], sub4[40], sub5[40];
+    char sub1[40], sub2[40], sub3[40], sub4[40], sub5[40], subProc[40];
     snprintf(sub1, sizeof(sub1), "ACTIVE: %s", theme.name);
 
     int brightPct = ((static_cast<int>(_themes.brightness()) - 30) * 100) / (255 - 30);
@@ -1230,28 +1372,35 @@ void WatchUI::renderSettingsMenu(Canvas &c) {
         snprintf(sub5, sizeof(sub5), "INFO  REPLAY INTRO  REBOOT");
     }
 
-    const char *titles[5] = {
-        "COLOR THEME", "DISPLAY & POWER", "TIME & DATE", "SD MEMORY", "SYSTEM & INFO"
+    int onCount = 0;
+    for (uint8_t i = 0; i < 8; ++i) {
+        if (_themes.processEnabled(i)) onCount++;
+    }
+    snprintf(subProc, sizeof(subProc), "%d/8 RUNNING  TOGGLE EACH", onCount);
+
+    const char *titles[6] = {
+        "COLOR THEME", "DISPLAY & POWER", "TIME & DATE",
+        "SD MEMORY", "PROCESSES", "SYSTEM & INFO"
     };
-    const char *subs[5] = {sub1, sub2, sub3, sub4, sub5};
+    const char *subs[6] = {sub1, sub2, sub3, sub4, subProc, sub5};
 
     const int cardX  = 24;
     const int cardW  = 362;
-    const int cardH  = 68;
-    const int gapY   = 8;
-    const int startY = 92;
+    const int cardH  = 58;
+    const int gapY   = 6;
+    const int startY = 84;
 
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 6; ++i) {
         int cy = startY + i * (cardH + gapY);
         c.fillChamferRect(cardX, cy, cardW, cardH, 12, cSurface);
         c.drawChamferRect(cardX, cy, cardW, cardH, 12, 2, cBorder);
 
-        c.fillRect(cardX + 12, cy + 14, 5, cardH - 28, cPrimary);
-        c.drawText(cardX + 30, cy + 12, titles[i], 2, cPrimary, 1);
-        c.drawText(cardX + 30, cy + 40, subs[i],   2, cMid,     1);
+        c.fillRect(cardX + 12, cy + 12, 5, cardH - 24, cPrimary);
+        c.drawText(cardX + 30, cy + 8, titles[i], 2, cPrimary, 1);
+        c.drawText(cardX + 30, cy + 32, subs[i],   2, cMid,     1);
 
         if (i == 0) {
-            c.fillChamferRect(cardX + cardW - 52, cy + 16, 22, 36, 5, cPrimary);
+            c.fillChamferRect(cardX + cardW - 52, cy + 12, 22, 34, 5, cPrimary);
         }
         c.drawChevron(cardX + cardW - 18, cy + cardH / 2, 8, 6, 2, 2, cPrimary);
     }
@@ -1544,4 +1693,42 @@ void WatchUI::renderSdMemory(Canvas &c) {
 
     c.fillChamferRect(212, 424, 174, 58, 10, pri);
     c.drawTextCentered(299, 444, "NOTES", 2, 0x0000, 1);
+}
+
+void WatchUI::renderProcesses(Canvas &c) {
+    const ColorTheme &theme = _themes.current();
+    const WatchTime wt = _hw.getTime();
+    char timeHdr[8];
+    snprintf(timeHdr, sizeof(timeHdr), "%02u:%02u", wt.hour, wt.minute);
+    drawHeader(c, "PROCESSES", timeHdr);
+
+    const uint16_t cPrimary = Canvas::rgb(theme.primary);
+    const uint16_t cMid     = Canvas::rgbScaled(theme.primary, 165);
+    const uint16_t cBorder  = Canvas::rgbScaled(theme.primary, 110);
+    const uint16_t cSurface = Canvas::rgbScaled(theme.primary, 20);
+    const uint16_t cDim     = Canvas::rgbScaled(theme.primary, 90);
+
+    const int rowX = 24;
+    const int rowW = 362;
+    const int rowH = 46;
+    const int gapY = 4;
+    const int startY = 84;
+
+    for (int i = 0; i < 8; ++i) {
+        int y = startY + i * (rowH + gapY);
+        bool on = _themes.processEnabled(static_cast<uint8_t>(i));
+        bool live = (_screen == kProcessScreens[i]);
+        c.fillChamferRect(rowX, y, rowW, rowH, 10, cSurface);
+        c.drawChamferRect(rowX, y, rowW, rowH, 10, live ? 3 : 2, on ? cBorder : cDim);
+        c.drawText(rowX + 16, y + 14, kProcessNames[i], 2, on ? cPrimary : cDim, 1);
+        if (live) {
+            c.drawText(rowX + 120, y + 14, "OPEN", 2, cMid, 1);
+        }
+
+        const int tx = rowX + rowW - 86;
+        const int ty = y + 8;
+        c.fillChamferRect(tx, ty, 70, 30, 8, on ? cPrimary : cSurface);
+        c.drawChamferRect(tx, ty, 70, 30, 8, 2, on ? cPrimary : cDim);
+        c.drawTextCentered(tx + 35, ty + 8, on ? "ON" : "OFF", 2, on ? 0x0000 : cDim, 1);
+    }
 }

@@ -22,6 +22,7 @@ public:
         DATETIME,
         SYSTEM,
         SD_MEMORY,
+        PROCESSES,
         APP_CALC,
         APP_WIFI,
         APP_CHAT,
@@ -78,6 +79,7 @@ private:
     void handleDateTimeTouch(const TouchEvent &ev);
     void handleSystemTouch(const TouchEvent &ev);
     void handleSdMemoryTouch(const TouchEvent &ev);
+    void handleProcessesTouch(const TouchEvent &ev);
 
     void render();
     void drawHeader(Canvas &c, const char *title, const char *rightText = nullptr);
@@ -92,6 +94,7 @@ private:
     void renderDateTime(Canvas &c);
     void renderSystem(Canvas &c);
     void renderSdMemory(Canvas &c);
+    void renderProcesses(Canvas &c);
 
     void resetInactivityTimer();
     void switchScreen(Screen next);
@@ -99,6 +102,11 @@ private:
     bool isSettingsSubScreen(Screen s) const;
     void enterIdlePower();  // display sleep → radios + heavy work off (RTC kept)
     void leaveIdlePower();  // wake → restore CPU + BLE / app radios transparently
+    void hideScreenOnly();  // DOWN button: panel off, current app keeps running
+    void showHiddenScreen();
+    int processIndexForScreen(Screen s) const;
+    bool processAllowed(Screen s) const;
+    void stopDisabledProcess(uint8_t idx);
 
     HardwareManager &_hw;
     ThemeManager &_themes;

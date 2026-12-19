@@ -71,13 +71,21 @@ public:
     void setTouchDragOnly(bool enabled) { _touchDragOnly = enabled; }
     bool touchDragOnly() const { return _touchDragOnly; }
 
-    // Physical buttons (BOOT GPIO0 + PMU power key short press)
+    // Physical buttons: GPIO0 user/DOWN vs PMU PWR (kept separate)
+    bool consumeDownButton();
+    bool consumePwrButton();
+    // Legacy combined poll — true if either outer button fired
     bool consumeWakeOrBackButton();
 
     // Screen sleep / wake (manages XL9555 DISP_EN + CO5300 + brightness)
     void sleepScreen();
     void wakeScreen(uint8_t targetBrightness);
     bool isScreenAsleep() const { return _screenAsleep; }
+
+    // Hide panel only — CPU/apps/radios keep running (not full idle sleep)
+    void hideScreen();
+    void showScreen(uint8_t targetBrightness);
+    bool isScreenHidden() const { return _screenHidden; }
 
     // RTC time management (PCF85063A with fallback to millis clock)
     WatchTime getTime();
@@ -158,6 +166,7 @@ private:
     bool _drvInStandby      = false;
     uint32_t _drvStandbyAtMs = 0;
     bool _screenAsleep      = false;
+    bool _screenHidden      = false;
     const char *_touchModel = "CST92XX";
 
     // Touch gesture state machine
@@ -178,6 +187,8 @@ private:
     bool _bootBtnPrev       = true;
     uint32_t _bootBtnEdgeMs = 0;
     bool _wakeOrBackPending = false;
+    bool _downBtnPending    = false;
+    bool _pwrBtnPending     = false;
 
     // Software clock fallback if RTC absent/uninitialized
     WatchTime _softBaseTime;

@@ -519,6 +519,7 @@ void HardwareManager::update() {
         s_pmuIrqFlag = false;
         _pmu.getIrqStatus();
         if (_pmu.isPekeyShortPressIrq()) {
+            _pwrBtnPending = true;
             _wakeOrBackPending = true;
         }
         _pmu.clearIrqStatus();
@@ -528,6 +529,7 @@ void HardwareManager::update() {
     bool btnState = digitalRead(BoardConfig::PIN_BOOT_BTN);
     if (!btnState && _bootBtnPrev && (now - _bootBtnEdgeMs > 220)) {
         _bootBtnEdgeMs = now;
+        _downBtnPending = true;
         _wakeOrBackPending = true;
     }
     _bootBtnPrev = btnState;
@@ -541,9 +543,29 @@ void HardwareManager::update() {
     }
 }
 
+bool HardwareManager::consumeDownButton() {
+    if (_downBtnPending) {
+        _downBtnPending = false;
+        _wakeOrBackPending = _pwrBtnPending;
+        return true;
+    }
+    return false;
+}
+
+bool HardwareManager::consumePwrButton() {
+    if (_pwrBtnPending) {
+        _pwrBtnPending = false;
+        _wakeOrBackPending = _downBtnPending;
+        return true;
+    }
+    return false;
+}
+
 bool HardwareManager::consumeWakeOrBackButton() {
     if (_wakeOrBackPending) {
         _wakeOrBackPending = false;
+        _downBtnPending = false;
+        _pwrBtnPending = false;
         return true;
     }
     return false;
@@ -786,15 +808,18 @@ void HardwareManager::sleepScreen() {
         return;
     }
     Serial.println("[HW] sleepScreen()");
-    _display.sleep();
-    if (_expOk) {
-        _exp.digitalWrite(BoardConfig::EXP_DISP_EN, LOW);
+    if (!_screenHidden) {
+        _display.sleep();
+        if (_expOk) {
+            _exp.digitalWrite(BoardConfig::EXP_DISP_EN, LOW);
+        }
     }
+    _screenHidden = false;
     _screenAsleep = true;
 }
 
 void HardwareManager::wakeScreen(uint8_t targetBrightness) {
-    if (!_screenAsleep) {
+    if (!_screenAsleep && !_screenHidden) {
         return;
     }
     Serial.printf("[HW] wakeScreen(bright=%u)\n", targetBrightness);
@@ -805,6 +830,33 @@ void HardwareManager::wakeScreen(uint8_t targetBrightness) {
     _display.wakeup();
     _display.setBrightness(targetBrightness);
     _screenAsleep = false;
+    _screenHidden = false;
+}
+
+void HardwareManager::hideScreen() {
+    if (_screenAsleep || _screenHidden) {
+        return;
+    }
+    Serial.println("[HW] hideScreen() panel off, apps keep running");
+    _display.sleep();
+    if (_expOk) {
+        _exp.digitalWrite(BoardConfig::EXP_DISP_EN, LOW);
+    }
+    _screenHidden = true;
+}
+
+void HardwareManager::showScreen(uint8_t targetBrightness) {
+    if (!_screenHidden || _screenAsleep) {
+        return;
+    }
+    Serial.printf("[HW] showScreen(bright=%u)\n", targetBrightness);
+    if (_expOk) {
+        _exp.digitalWrite(BoardConfig::EXP_DISP_EN, HIGH);
+        delay(10);
+    }
+    _display.wakeup();
+    _display.setBrightness(targetBrightness);
+    _screenHidden = false;
 }
 
 WatchTime HardwareManager::getTime() {

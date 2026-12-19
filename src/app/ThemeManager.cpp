@@ -34,6 +34,7 @@ void ThemeManager::begin() {
         _brightness      = prefs.getUChar("bright", 220);
         _sleepTimeoutSec = prefs.getUShort("sleep", 30);
         _utcOffsetHours  = prefs.getChar("tz_hr", 10);
+        _processMask     = prefs.getUChar("procs", 0xFF);
         if (ver < kCfgSchemaVer) {
             _hapticsEnabled = false; // Override any old saved true -> OFF
             needsMigrationSave = true;
@@ -65,6 +66,7 @@ void ThemeManager::save() {
         prefs.putUShort("sleep", _sleepTimeoutSec);
         prefs.putBool("haptic", _hapticsEnabled);
         prefs.putChar("tz_hr", _utcOffsetHours);
+        prefs.putUChar("procs", _processMask);
         prefs.end();
     }
 }
@@ -108,6 +110,22 @@ void ThemeManager::setSleepTimeoutSec(uint16_t sec) {
 void ThemeManager::setHapticsEnabled(bool enabled) {
     if (_hapticsEnabled != enabled) {
         _hapticsEnabled = enabled;
+        save();
+    }
+}
+
+bool ThemeManager::processEnabled(uint8_t idx) const {
+    if (idx >= PROC_COUNT) return true;
+    return (_processMask & static_cast<uint8_t>(1u << idx)) != 0;
+}
+
+void ThemeManager::setProcessEnabled(uint8_t idx, bool on) {
+    if (idx >= PROC_COUNT) return;
+    uint8_t bit = static_cast<uint8_t>(1u << idx);
+    uint8_t next = on ? static_cast<uint8_t>(_processMask | bit)
+                      : static_cast<uint8_t>(_processMask & static_cast<uint8_t>(~bit));
+    if (next != _processMask) {
+        _processMask = next;
         save();
     }
 }

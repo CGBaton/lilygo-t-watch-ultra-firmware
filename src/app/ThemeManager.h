@@ -38,6 +38,11 @@ public:
     int8_t utcOffsetHours() const { return _utcOffsetHours; }
     void setUtcOffsetHours(int8_t hrs);
 
+    static constexpr uint8_t PROC_COUNT = 8;
+    bool processEnabled(uint8_t idx) const;
+    void setProcessEnabled(uint8_t idx, bool on);
+    uint8_t processMask() const { return _processMask; }
+
 private:
     void save();
 
@@ -46,4 +51,5 @@ private:
     uint16_t _sleepTimeoutSec = 30;    // 0 = Never
     bool _hapticsEnabled      = false; // Tap haptics OFF by default to save battery
     int8_t _utcOffsetHours    = 10;    // Default UTC+10 (Vladivostok)
+    uint8_t _processMask      = 0xFF;  // bit i = process i enabled
 };
