@@ -1345,13 +1345,12 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
     }
 
     private void scanAllWindows() {
-        Set<String> seen = new HashSet<>();
-        List<String> lines = new ArrayList<>();
+        List<UiFrag> frags = new ArrayList<>();
 
         AccessibilityNodeInfo active = getRootInActiveWindow();
         if (active != null) {
             try {
-                collectLines(active, lines, seen);
+                collectFrags(active, frags);
             } finally {
                 active.recycle();
             }
@@ -1367,7 +1366,7 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
                     try {
                         CharSequence pkg = root.getPackageName();
                         if (pkg != null && !isGoogleUiPackage(pkg.toString())) continue;
-                        collectLines(root, lines, seen);
+                        collectFrags(root, frags);
                     } finally {
                         root.recycle();
                     }
@@ -1375,6 +1374,7 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
             }
         }
 
+        List<String> lines = mergeFragsToLines(frags);
         if (lines.isEmpty()) return;
         String query = pendingQuery.get();
         String candidate = extractAnswer(lines, query);
@@ -1386,20 +1386,40 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         if (score < 40) return;
 
         long now = System.currentTimeMillis();
-        // Top lead only: update while the summary streams, not when bottom essay grows.
-        boolean better = score > bestScore;
-        boolean sameLeadGrowing = !TextUtils.isEmpty(bestCandidate)
-                && candidate.startsWith(bestCandidate.substring(0, Math.min(36, bestCandidate.length())))
-                && candidate.length() > bestCandidate.length()
-                && candidate.length() <= TOP_MAX_CHARS + 40;
-        boolean replaceShort = bestCandidate.length() < MIN_EMIT_LEN && candidate.length() >= MIN_EMIT_LEN;
-        if (better || sameLeadGrowing || replaceShort) {
-            bestScore = Math.max(bestScore, score);
-            bestCandidate = candidate;
-            lastChangeMs = now;
-            sawNewContent = true;
-            MainActivity.onChromeCaptureProgress("краткий ответ · " + candidate.length() + " симв.");
+        if (!acceptLeadCandidate(candidate)) return;
+        bestScore = Math.max(bestScore, score);
+        bestCandidate = candidate;
+        lastChangeMs = now;
+        sawNewContent = true;
+        MainActivity.onChromeCaptureProgress("краткий ответ · " + candidate.length() + " симв.");
+    }
+
+    /**
+     * Keep the candidate that starts at THIS answer's lead.
+     * Never replace a true lead with a later / mid-answer block.
+     */
+    private static boolean acceptLeadCandidate(String candidate) {
+        if (TextUtils.isEmpty(candidate)) return false;
+        if (TextUtils.isEmpty(bestCandidate)) return true;
+        String best = bestCandidate.trim();
+        String next = candidate.trim();
+        int nBest = Math.min(28, best.length());
+        int nNext = Math.min(28, next.length());
+        if (nBest < 12 || nNext < 12) {
+            return next.length() >= best.length();
         }
+        String bestHead = best.substring(0, nBest);
+        String nextHead = next.substring(0, nNext);
+        // Same lead, still streaming: keep the longer prefix of the same start.
+        if (next.startsWith(bestHead) || best.startsWith(nextHead)) {
+            return next.length() >= best.length() || next.startsWith(bestHead);
+        }
+        // New text starts earlier and still contains the old lead → old was mid-answer.
+        if (next.contains(bestHead) && !best.contains(nextHead)) {
+            return true;
+        }
+        // Different start that does not contain the current lead: later block, ignore.
+        return false;
     }
 
     private static boolean isStaleOrBaseline(String candidate) {
@@ -1463,109 +1483,170 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
                 || p.contains("googlequicksearchbox");
     }
 
-    private static void collectLines(AccessibilityNodeInfo node, List<String> lines, Set<String> seen) {
+    private static final class UiFrag {
+        final String text;
+        final int top;
+        final int left;
+        final int bottom;
+        final int order;
+
+        UiFrag(String text, int top, int left, int bottom, int order) {
+            this.text = text;
+            this.top = top;
+            this.left = left;
+            this.bottom = bottom;
+            this.order = order;
+        }
+    }
+
+    private static boolean childHasVisibleText(AccessibilityNodeInfo node) {
+        if (node == null) return false;
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child == null) continue;
+            try {
+                CharSequence t = child.getText();
+                if (t != null && cleanLine(t.toString()).length() > 0) return true;
+            } finally {
+                child.recycle();
+            }
+        }
+        return false;
+    }
+
+    private static void collectFrags(AccessibilityNodeInfo node, List<UiFrag> out) {
         if (node == null) return;
+        Rect r = new Rect();
+        node.getBoundsInScreen(r);
+        boolean visible = r.width() > 2 && r.height() > 2 && r.bottom > 0;
         CharSequence t = node.getText();
-        if (t != null) {
-            String s = cleanLine(t.toString());
-            if (!s.isEmpty() && seen.add(s)) lines.add(s);
+        String s = t != null ? cleanLine(t.toString()) : "";
+        if (s.isEmpty()) {
+            CharSequence d = node.getContentDescription();
+            CharSequence cls = node.getClassName();
+            String c = cls != null ? cls.toString() : "";
+            boolean textish = c.contains("TextView") || c.endsWith(".View");
+            boolean button = c.contains("Button");
+            if (d != null && textish && !button) {
+                s = cleanLine(d.toString());
+            }
+        }
+        // Leaf text only — parent aggregates scramble wrapped AI Mode sentences.
+        if (visible && !s.isEmpty() && !childHasVisibleText(node)) {
+            out.add(new UiFrag(s, r.top, r.left, r.bottom, out.size()));
         }
         for (int i = 0; i < node.getChildCount(); i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child == null) continue;
             try {
-                collectLines(child, lines, seen);
+                collectFrags(child, out);
             } finally {
                 child.recycle();
             }
         }
     }
 
-    private static String extractAnswer(List<String> lines, String query) {
-        // Text AFTER the latest echo of THIS query only (ignore previous Q/A).
-        int afterQuery = -1;
-        if (query != null && query.length() > 3) {
-            for (int i = 0; i < lines.size(); i++) {
-                if (isQueryEcho(cleanLine(lines.get(i)), query)) afterQuery = i;
+    /** Visual top-to-bottom lines. Short AI Mode fragments on one row become one line. */
+    private static List<String> mergeFragsToLines(List<UiFrag> frags) {
+        List<String> lines = new ArrayList<>();
+        if (frags == null || frags.isEmpty()) return lines;
+        List<UiFrag> ordered = new ArrayList<>(frags);
+        ordered.sort((a, b) -> {
+            int dy = Integer.compare(a.top, b.top);
+            if (dy != 0) return dy;
+            int dx = Integer.compare(a.left, b.left);
+            return dx != 0 ? dx : Integer.compare(a.order, b.order);
+        });
+        StringBuilder row = new StringBuilder();
+        int rowTop = Integer.MIN_VALUE;
+        int rowBottom = Integer.MIN_VALUE;
+        Set<String> seenFrag = new HashSet<>();
+        for (UiFrag f : ordered) {
+            String key = f.top + "|" + f.left + "|" + f.text;
+            if (!seenFrag.add(key)) continue;
+            boolean sameRow = row.length() > 0 && Math.abs(f.top - rowTop) <= 22;
+            if (!sameRow) {
+                if (row.length() > 0) lines.add(cleanLine(row.toString()));
+                row.setLength(0);
+                rowTop = f.top;
+                rowBottom = f.bottom;
+            } else {
+                rowBottom = Math.max(rowBottom, f.bottom);
             }
+            if (row.length() > 0) {
+                char last = row.charAt(row.length() - 1);
+                char first = f.text.charAt(0);
+                if (last != ' ' && first != ' ' && first != '.' && first != ','
+                        && first != ':' && first != ';' && first != ')' && first != '»') {
+                    row.append(' ');
+                }
+            }
+            row.append(f.text);
         }
-        if (afterQuery < 0) {
-            // Chrome AI Mode often does not expose the question as its own line.
-            // Take text after the previous captured answer (this question's new reply).
-            afterQuery = lastIndexOfPriorAnswer(lines);
-        }
-        List<String> slice = new ArrayList<>();
-        if (afterQuery >= 0) {
-            for (int i = afterQuery + 1; i < lines.size(); i++) slice.add(lines.get(i));
-        } else {
-            // No echo and no prior answer: newest prose block, top lines only.
-            slice.addAll(lastProseBlockLines(lines, query));
-        }
-        if (slice.isEmpty()) return "";
+        if (row.length() > 0) lines.add(cleanLine(row.toString()));
+        return lines;
+    }
 
+    private static String extractAnswer(List<String> lines, String query) {
+        // Start at the first line of THIS AI Mode reply — never a later block.
+        int start = indexAfterThisAnswerHeader(lines, query);
         List<String> body = new ArrayList<>();
         boolean started = false;
-        for (String raw : slice) {
-            String s = cleanLine(raw);
+        for (int i = Math.max(0, start); i < lines.size(); i++) {
+            String s = cleanLine(lines.get(i));
             if (s.isEmpty()) continue;
+            if (isAnswerHeader(s, query)) continue;
             if (isSectionStop(s)) {
-                if (started) break; // end of lead / start of sources
+                if (started) break;
                 continue;
             }
             if (isUiChromeJunk(s)) continue;
-            if (isQueryEcho(s, query)) continue;
             if (isFollowUpChip(s)) continue;
             if (looksLikeSourceCard(s)) continue;
             if (looksLikeCodeOrHtml(s)) continue;
             if (isMostlyUrl(s)) continue;
-            if (!started && s.length() < 16) continue;
-            // Soft break: short heading after we already have lead → stop (bottom detail).
-            if (started && s.length() < 28 && !s.contains(".") && !s.contains(",")
-                    && !s.contains("!") && letterRatio(s) < 0.7f) {
-                break;
-            }
             body.add(s);
             started = true;
-            if (body.size() >= TOP_LINES + 2) break; // don't keep collecting long bottom
+            if (body.size() >= TOP_LINES) break;
         }
-        // FIRST ~5 lines of this reply — short top summary, not longest/bottom block.
         return topLeadSummary(body, query);
     }
 
-    /** Index of the last line that belongs to the previous captured answer. */
-    private static int lastIndexOfPriorAnswer(List<String> lines) {
-        String prev = lastEmitted.get();
-        if (TextUtils.isEmpty(prev)) prev = baselineAnswer.get();
-        if (TextUtils.isEmpty(prev) || lines == null) return -1;
-        String needle = prev.length() > 48 ? prev.substring(0, 48) : prev;
-        needle = needle.toLowerCase(Locale.ROOT);
-        int found = -1;
+    /** First content line after the query / «Ответ в режиме ИИ» header of THIS reply. */
+    private static int indexAfterThisAnswerHeader(List<String> lines, String query) {
+        if (lines == null || lines.isEmpty()) return 0;
+        int header = -1;
+        boolean inHeader = false;
         for (int i = 0; i < lines.size(); i++) {
-            String s = cleanLine(lines.get(i)).toLowerCase(Locale.ROOT);
-            if (s.length() < 12) continue;
-            if (s.contains(needle) || needle.contains(s)) found = i;
-        }
-        return found;
-    }
-
-    /** Newest contiguous prose block — used when Chrome does not echo the question. */
-    private static List<String> lastProseBlockLines(List<String> lines, String query) {
-        List<String> last = new ArrayList<>();
-        List<String> cur = new ArrayList<>();
-        if (lines == null) return last;
-        for (String raw : lines) {
-            String s = cleanLine(raw);
-            if (s.isEmpty() || isUiChromeJunk(s) || isQueryEcho(s, query)
-                    || isFollowUpChip(s) || looksLikeSourceCard(s)
-                    || looksLikeCodeOrHtml(s) || isMostlyUrl(s) || isSectionStop(s)) {
-                if (!cur.isEmpty()) last = new ArrayList<>(cur);
-                cur.clear();
+            String s = cleanLine(lines.get(i));
+            if (isAnswerHeader(s, query)) {
+                // Only the first header cluster of THIS reply. A later status
+                // line such as "Ответ от режима ИИ готов" must not move the start.
+                if (header < 0 || inHeader) {
+                    header = i;
+                    inHeader = true;
+                }
                 continue;
             }
-            cur.add(s);
+            if (inHeader) return header + 1;
         }
-        if (!cur.isEmpty()) last = cur;
-        return last;
+        if (header >= 0) return header + 1;
+        // No header: first real prose after the AI Mode tabs, still from the top.
+        for (int i = 0; i < lines.size(); i++) {
+            String s = cleanLine(lines.get(i));
+            if (s.isEmpty() || isUiChromeJunk(s) || isAnswerHeader(s, query)) continue;
+            if (s.length() >= 12) return i;
+        }
+        return 0;
+    }
+
+    private static boolean isAnswerHeader(String s, String query) {
+        if (s == null) return false;
+        if (isQueryEcho(s, query)) return true;
+        String l = s.toLowerCase(Locale.ROOT);
+        return l.contains("исходный запрос")
+                || l.contains("ответ в режиме ии")
+                || l.contains("чат в режиме ии");
     }
 
     /** Leading summary of the newest reply: first ~5 prose lines / ~480 chars. */
@@ -1692,7 +1773,8 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         String ql = query.toLowerCase(Locale.ROOT).trim();
         String sl = s.toLowerCase(Locale.ROOT).trim();
         if (sl.equals(ql) || sl.equals(ql + "?")) return true;
-        return ql.length() > 10 && sl.contains(ql) && s.length() < query.length() + 20;
+        // Header line only — a later answer sentence may repeat the query.
+        return sl.contains("исходный запрос") && sl.contains(ql);
     }
 
     private static String stripQueryPrefix(String text, String query) {
@@ -1774,6 +1856,12 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         if (l.startsWith("http://") || l.startsWith("https://") || l.startsWith("www.")) return true;
         if (l.contains("google app") || l.contains("открыть в приложении")
                 || l.equals("новый чат") || l.equals("new chat")) {
+            return true;
+        }
+        if (l.contains("скопировать") || l.contains("персонализац")
+                || l.contains("микрофон") || l.contains("загрузить изображ")
+                || l.contains("история режима") || l.contains("создать временный")
+                || l.contains("ответ от режима ии")) {
             return true;
         }
         return false;
