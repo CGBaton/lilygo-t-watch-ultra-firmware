@@ -1490,6 +1490,20 @@ public class MainActivity extends AppCompatActivity {
         if (!isOurA11yEnabled()) {
             throw new Exception("включите службу CGB AI в спец. возможностях");
         }
+        if (!ChromeAiAccessibilityService.isServiceAlive()) {
+            ui.post(() -> setStatus("жду службу CGB AI…"));
+            long a11yDeadline = System.currentTimeMillis() + 5000;
+            while (!ChromeAiAccessibilityService.isServiceAlive()
+                    && System.currentTimeMillis() < a11yDeadline) {
+                try { Thread.sleep(250); } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            if (!ChromeAiAccessibilityService.isServiceAlive()) {
+                throw new Exception("включите службу CGB AI в спец. возможностях");
+            }
+        }
 
         sChromeAnswer = null;
         sChromeSource = null;

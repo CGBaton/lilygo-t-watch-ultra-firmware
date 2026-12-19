@@ -140,7 +140,7 @@ static void handleSerialCommand(const char *cmd) {
     } else if (strcmp(cmd, "AITEST") == 0) {
         g_ui.aiApp().runSelfTest();
     } else if (strcmp(cmd, "AIBLE") == 0) {
-        // Start BLE advertise without opening AI UI (for SLEEP/WAKE resume checks).
+        // Diag: start an AI BLE session (same as opening the AI app).
         Serial.println("[DIAG] AIBLE: starting BLE thin-client advertise");
         g_ui.aiApp().onEnter(g_hw);
         Serial.printf("[DIAG] AIBLE: ready=%d connected=%d\n",

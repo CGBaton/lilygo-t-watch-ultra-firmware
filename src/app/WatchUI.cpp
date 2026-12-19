@@ -5,6 +5,7 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <esp_wifi.h>
 #include <math.h>
 #include <stdio.h>
 
@@ -132,12 +133,16 @@ void WatchUI::enterIdlePower() {
     WiFi.persistent(false);
     WiFi.disconnect(true, true);
     WiFi.mode(WIFI_OFF);
+    esp_wifi_stop();
+    _hw.setGpsPower(false);
+    _hw.setSensorPower(false);
+    _hw.setLoraPower(false);
     _hw.setHapticStandby();
 
     _savedCpuMhz = getCpuFrequencyMhz();
-    if (_savedCpuMhz > 80) {
-        setCpuFrequencyMhz(80);
-        Serial.printf("[PWR] CPU %u -> 80 MHz for sleep\n",
+    if (_savedCpuMhz > 40) {
+        setCpuFrequencyMhz(40);
+        Serial.printf("[PWR] CPU %u -> 40 MHz for sleep\n",
                       static_cast<unsigned>(_savedCpuMhz));
     }
 }
@@ -151,7 +156,7 @@ void WatchUI::leaveIdlePower() {
         _savedCpuMhz = 0;
     }
 
-    // BLE advertise so APK reconnects; AI chat text stays in RAM.
+    // BLE only if the user was in the AI app; chat text stays in RAM.
     _aiApp.onDisplayWake();
 
     // Transparent app radio restore — user stays on the same screen/chat.
@@ -292,9 +297,8 @@ void WatchUI::update() {
                 _dirty = true;
             }
         }
-        // Pump BLE while awake even off AI UI (persist link across calc ↔ AI).
-        // While asleep BLE is soft-stopped — no radio pump (battery).
-        if (_aiApp.bleRunning()) {
+        // BLE runs only during an AI session (app open). Sleep already soft-stops the radio.
+        if (_aiApp.aiSessionActive() && _aiApp.bleRunning()) {
             if (_aiApp.update() && _screen == Screen::APP_AI) {
                 _dirty = true;
             }

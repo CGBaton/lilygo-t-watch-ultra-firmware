@@ -87,17 +87,10 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         final AtomicBoolean ok = new AtomicBoolean(false);
         svc.pollHandler.post(() -> {
             try {
-                AccessibilityNodeInfo root = svc.getRootInActiveWindow();
-                if (root == null) root = svc.findChromeRoot();
-                if (root == null) return;
-                try {
-                    AccessibilityNodeInfo input = svc.findChatInput(root);
-                    if (input != null) {
-                        ok.set(true);
-                        input.recycle();
-                    }
-                } finally {
-                    root.recycle();
+                AccessibilityNodeInfo input = svc.findChatInputAnywhere();
+                if (input != null) {
+                    ok.set(true);
+                    input.recycle();
                 }
             } catch (Exception ignored) {
             } finally {
@@ -120,14 +113,7 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         final AtomicBoolean ok = new AtomicBoolean(false);
         svc.pollHandler.post(() -> {
             try {
-                AccessibilityNodeInfo root = svc.getRootInActiveWindow();
-                if (root == null) root = svc.findChromeRoot();
-                if (root == null) return;
-                try {
-                    ok.set(svc.clickAiModeEntry(root));
-                } finally {
-                    root.recycle();
-                }
+                ok.set(svc.clickAiModeEntryAnywhere());
             } catch (Exception ignored) {
             } finally {
                 done.countDown();
@@ -263,65 +249,91 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
     }
 
     private boolean typeAndSubmit(String query) {
+        AccessibilityNodeInfo input = findChatInputAnywhere();
+        if (input == null) {
+            MainActivity.onChromeCaptureProgress("нет поля чата ИИ");
+            return false;
+        }
         AccessibilityNodeInfo root = getRootInActiveWindow();
         if (root == null) root = findChromeRoot();
-        if (root == null) return false;
         try {
-            AccessibilityNodeInfo input = findChatInput(root);
-            if (input == null) {
-                MainActivity.onChromeCaptureProgress("нет поля чата ИИ");
+            input.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+            input.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+            try { Thread.sleep(180); } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+            // Re-find after focus — Chrome WebView often rebuilds the composer node.
+            AccessibilityNodeInfo liveInput = findChatInputAnywhere();
+            if (liveInput != null) {
+                input.recycle();
+                input = liveInput;
+            }
+            Bundle args = new Bundle();
+            args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, query);
+            boolean set = input.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+            if (!set) {
+                input.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+                set = input.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+            }
+            if (!set) {
+                MainActivity.onChromeCaptureProgress("не удалось вписать вопрос");
                 return false;
             }
-            try {
-                input.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
-                input.performAction(AccessibilityNodeInfo.ACTION_CLICK);
-                try { Thread.sleep(120); } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                }
-                Bundle args = new Bundle();
-                args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, query);
-                boolean set = input.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
-                if (!set) {
-                    input.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
-                    set = input.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
-                }
-                if (!set) return false;
+            MainActivity.onChromeCaptureProgress("вопрос в поле чата");
 
-                try { Thread.sleep(250); } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                }
-
-                // Refresh root — Send often appears only after text is set.
-                AccessibilityNodeInfo liveRoot = getRootInActiveWindow();
-                if (liveRoot == null) liveRoot = findChromeRoot();
-                boolean sent = false;
-                try {
-                    // 1) IME Enter on composer
-                    if (Build.VERSION.SDK_INT >= 30) {
-                        sent = input.performAction(
-                                AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId());
-                    }
-                    // 2) Send control near the composer (siblings / parent row)
-                    if (!sent) sent = clickSendNearComposer(input);
-                    // 3) Send anywhere in Chrome AI chrome (strict labels only)
-                    if (!sent && liveRoot != null) sent = clickSendNear(liveRoot);
-                    // 4) Gesture tap on nearest send-looking clickable to the right of input
-                    if (!sent) sent = gestureTapSendNear(input, liveRoot != null ? liveRoot : root);
-                } finally {
-                    if (liveRoot != null && liveRoot != root) liveRoot.recycle();
-                }
-
-                MainActivity.onChromeCaptureProgress(sent
-                        ? "вопрос отправлен в чат"
-                        : "не нажалась Отправить");
-                // Must actually send — otherwise watch waits on unsent text.
-                return sent;
-            } finally {
-                input.recycle();
+            try { Thread.sleep(280); } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
             }
+
+            AccessibilityNodeInfo liveRoot = getRootInActiveWindow();
+            if (liveRoot == null) liveRoot = findChromeRoot();
+            boolean sent = false;
+            try {
+                // IME Enter often reports success without actually sending — always
+                // follow with a real Send click if the query is still in the field.
+                if (Build.VERSION.SDK_INT >= 30) {
+                    input.performAction(
+                            AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId());
+                }
+                try { Thread.sleep(180); } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                sent = !composerStillHas(input, query);
+                if (!sent) sent = clickSendNearComposer(input);
+                if (!sent && liveRoot != null) sent = clickSendNear(liveRoot);
+                if (!sent) sent = gestureTapSendNear(input, liveRoot != null ? liveRoot : root);
+                try { Thread.sleep(220); } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                AccessibilityNodeInfo after = findChatInputAnywhere();
+                if (after != null) {
+                    sent = !composerStillHas(after, query);
+                    after.recycle();
+                }
+            } finally {
+                if (liveRoot != null && liveRoot != root) liveRoot.recycle();
+            }
+
+            MainActivity.onChromeCaptureProgress(sent
+                    ? "вопрос отправлен в чат"
+                    : "не нажалась Отправить");
+            return sent;
         } finally {
-            root.recycle();
+            input.recycle();
+            if (root != null) root.recycle();
         }
+    }
+
+    private static boolean composerStillHas(AccessibilityNodeInfo input, String query) {
+        if (input == null || TextUtils.isEmpty(query)) return false;
+        try {
+            input.refresh();
+        } catch (Exception ignored) {
+        }
+        CharSequence t = input.getText();
+        if (t == null) return false;
+        String s = t.toString().trim();
+        return s.equals(query) || s.contains(query);
     }
 
     private AccessibilityNodeInfo findChromeRoot() {
@@ -337,6 +349,82 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
             r.recycle();
         }
         return null;
+    }
+
+    /** Chrome AI Mode uses several windows; composer is often not in the active root. */
+    private AccessibilityNodeInfo findChatInputAnywhere() {
+        List<AccessibilityNodeInfo> roots = new ArrayList<>();
+        boolean scannedWindows = false;
+        if (Build.VERSION.SDK_INT >= 21) {
+            List<AccessibilityWindowInfo> windows = getWindows();
+            if (windows != null) {
+                scannedWindows = true;
+                for (AccessibilityWindowInfo w : windows) {
+                    if (w == null) continue;
+                    AccessibilityNodeInfo r = w.getRoot();
+                    if (r == null) continue;
+                    CharSequence pkg = r.getPackageName();
+                    if (pkg != null && isGoogleUiPackage(pkg.toString())) {
+                        roots.add(r);
+                    } else {
+                        r.recycle();
+                    }
+                }
+            }
+        }
+        if (!scannedWindows || roots.isEmpty()) {
+            AccessibilityNodeInfo active = getRootInActiveWindow();
+            if (active != null) roots.add(active);
+        }
+        AccessibilityNodeInfo best = null;
+        int bestScore = Integer.MIN_VALUE;
+        try {
+            for (AccessibilityNodeInfo root : roots) {
+                AccessibilityNodeInfo cand = findChatInput(root);
+                if (cand == null) continue;
+                int sc = scoreAiComposer(cand);
+                if (sc > bestScore) {
+                    if (best != null) best.recycle();
+                    best = cand;
+                    bestScore = sc;
+                } else {
+                    cand.recycle();
+                }
+            }
+        } finally {
+            for (AccessibilityNodeInfo root : roots) {
+                try { root.recycle(); } catch (Exception ignored) {}
+            }
+        }
+        return best;
+    }
+
+    private boolean clickAiModeEntryAnywhere() {
+        AccessibilityNodeInfo active = getRootInActiveWindow();
+        if (active != null) {
+            try {
+                if (clickAiModeEntry(active)) return true;
+            } finally {
+                active.recycle();
+            }
+        }
+        if (Build.VERSION.SDK_INT < 21) return false;
+        List<AccessibilityWindowInfo> windows = getWindows();
+        if (windows == null) return false;
+        for (AccessibilityWindowInfo w : windows) {
+            if (w == null) continue;
+            AccessibilityNodeInfo r = w.getRoot();
+            if (r == null) continue;
+            try {
+                CharSequence pkg = r.getPackageName();
+                if (pkg != null && isGoogleUiPackage(pkg.toString()) && clickAiModeEntry(r)) {
+                    return true;
+                }
+            } finally {
+                r.recycle();
+            }
+        }
+        return false;
     }
 
     private boolean clickAiModeEntry(AccessibilityNodeInfo node) {
@@ -397,16 +485,37 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
             }
         }
         for (AccessibilityNodeInfo n : edits) n.recycle();
-        // Require a real AI composer score — never pick feedback/review by default.
-        if (bestScore < 45) {
+        // Reject only hard-junk / tiny crumbs. Wide bottom Chrome fields must match
+        // even when the hint is empty (WebView often hides "Спросите…").
+        if (bestScore < 20) {
             if (best != null) best.recycle();
             return null;
         }
         return best;
     }
 
+    private static boolean isTextInput(AccessibilityNodeInfo n) {
+        if (n == null) return false;
+        if (n.isEditable()) return true;
+        CharSequence cls = n.getClassName();
+        if (cls != null && cls.toString().toLowerCase(Locale.ROOT).contains("edittext")) {
+            return true;
+        }
+        if (Build.VERSION.SDK_INT >= 21) {
+            List<AccessibilityNodeInfo.AccessibilityAction> actions = n.getActionList();
+            if (actions != null) {
+                for (AccessibilityNodeInfo.AccessibilityAction a : actions) {
+                    if (a != null && a.getId() == AccessibilityNodeInfo.ACTION_SET_TEXT) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     private static int scoreAiComposer(AccessibilityNodeInfo n) {
-        if (n == null || !n.isEditable()) return -1000;
+        if (n == null || !isTextInput(n)) return -1000;
         CharSequence h = null;
         if (Build.VERSION.SDK_INT >= 26) h = n.getHintText();
         CharSequence t = n.getText();
@@ -485,8 +594,7 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
 
     private static void collectEditables(AccessibilityNodeInfo node, List<AccessibilityNodeInfo> out) {
         if (node == null) return;
-        if (node.isEditable() || (node.getClassName() != null
-                && node.getClassName().toString().toLowerCase(Locale.ROOT).contains("edittext"))) {
+        if (isTextInput(node)) {
             out.add(AccessibilityNodeInfo.obtain(node));
         }
         for (int i = 0; i < node.getChildCount(); i++) {
@@ -860,11 +968,18 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
             }
         }
         if (afterQuery < 0) {
-            // Without a clear query echo, do not scrape older chat content.
-            return "";
+            // Chrome AI Mode often does not expose the question as its own line.
+            // Take text after the previous captured answer (this question's new reply).
+            afterQuery = lastIndexOfPriorAnswer(lines);
         }
         List<String> slice = new ArrayList<>();
-        for (int i = afterQuery + 1; i < lines.size(); i++) slice.add(lines.get(i));
+        if (afterQuery >= 0) {
+            for (int i = afterQuery + 1; i < lines.size(); i++) slice.add(lines.get(i));
+        } else {
+            // No echo and no prior answer: newest prose block, top lines only.
+            slice.addAll(lastProseBlockLines(lines, query));
+        }
+        if (slice.isEmpty()) return "";
 
         List<String> body = new ArrayList<>();
         boolean started = false;
@@ -893,6 +1008,42 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         }
         // FIRST ~5 lines of this reply — short top summary, not longest/bottom block.
         return topLeadSummary(body, query);
+    }
+
+    /** Index of the last line that belongs to the previous captured answer. */
+    private static int lastIndexOfPriorAnswer(List<String> lines) {
+        String prev = lastEmitted.get();
+        if (TextUtils.isEmpty(prev)) prev = baselineAnswer.get();
+        if (TextUtils.isEmpty(prev) || lines == null) return -1;
+        String needle = prev.length() > 48 ? prev.substring(0, 48) : prev;
+        needle = needle.toLowerCase(Locale.ROOT);
+        int found = -1;
+        for (int i = 0; i < lines.size(); i++) {
+            String s = cleanLine(lines.get(i)).toLowerCase(Locale.ROOT);
+            if (s.length() < 12) continue;
+            if (s.contains(needle) || needle.contains(s)) found = i;
+        }
+        return found;
+    }
+
+    /** Newest contiguous prose block — used when Chrome does not echo the question. */
+    private static List<String> lastProseBlockLines(List<String> lines, String query) {
+        List<String> last = new ArrayList<>();
+        List<String> cur = new ArrayList<>();
+        if (lines == null) return last;
+        for (String raw : lines) {
+            String s = cleanLine(raw);
+            if (s.isEmpty() || isUiChromeJunk(s) || isQueryEcho(s, query)
+                    || isFollowUpChip(s) || looksLikeSourceCard(s)
+                    || looksLikeCodeOrHtml(s) || isMostlyUrl(s) || isSectionStop(s)) {
+                if (!cur.isEmpty()) last = new ArrayList<>(cur);
+                cur.clear();
+                continue;
+            }
+            cur.add(s);
+        }
+        if (!cur.isEmpty()) last = cur;
+        return last;
     }
 
     /** Leading summary of the newest reply: first ~5 prose lines / ~480 chars. */

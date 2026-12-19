@@ -22,16 +22,17 @@ public:
     static constexpr const char *NUS_TX_UUID     = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"; // watch → phone (notify)
 
     void onEnter(HardwareManager &hw);
-    void onExit(); // leaves UI only — BLE session stays up while screen ON
+    void onExit(); // leaves AI UI — BLE advertise/link stop (battery)
     void stopAllRadios(); // soft-stop BLE before Chat / Notes SoftAP / ESP-NOW
     bool update(); // true if UI should redraw; safe to call off-screen
     bool handleTouch(const TouchEvent &ev); // true = leave to APPS_GRID
     void render(Canvas &c, const ColorTheme &theme);
 
     // Display sleep: soft-stop BLE immediately (no peer keep). Wake re-advertises
-    // so the phone APK can auto-reconnect without a manual tap.
+    // only if the AI app was open (in-session).
     void onDisplaySleep();
     void onDisplayWake();
+    bool aiSessionActive() const { return _aiSession; }
 
     // SoftAP is Notes-only; AI is BLE. Stubs keep WatchUI call sites compiling.
     bool wantsOpenWifi() const { return false; }
@@ -41,7 +42,7 @@ public:
     bool isBusy() const { return _awaitingAnswer; }
     bool bleRunning() const { return _bleReady; }
     bool bleConnected() const { return _bleConnected; }
-    bool allowAdvertise() const { return _bleReady && !_displayAsleep; }
+    bool allowAdvertise() const { return _bleReady && !_displayAsleep && _aiSession; }
     bool wantsBleAfterWake() const { return _resumeBleOnWake; }
 
     void runSelfTest(); // offline only — never blocks
@@ -99,7 +100,8 @@ private:
     bool     _answerStarted = false;
     uint32_t _askStartedMs = 0;
     volatile bool _displayAsleep = false;
-    bool     _resumeBleOnWake = false; // BLE was up before sleep → advertise again on wake
+    bool     _resumeBleOnWake = false; // AI session was open before sleep → advertise on wake
+    bool     _aiSession = false;       // true only while AI app is open (or AIBLE diag)
 
     // RX line assembly (phone may fragment writes across BLE packets)
     static constexpr size_t RX_ACC_CAP = 1536;

@@ -63,8 +63,7 @@ class AiBleServerCallbacks : public NimBLEServerCallbacks {
         (void)pServer;
         if (g_ai) {
             g_ai->onBleConnect(false);
-            // Re-advertise only while screen is awake and BLE session is kept alive
-            // (calc ↔ AI). Never advertise forever with the display asleep.
+            // Re-advertise only while the AI app session is open and the screen is awake.
             if (g_adv && g_ai->allowAdvertise()) {
                 g_adv->start();
             }
@@ -250,6 +249,10 @@ void AiApp::refreshBtStatus() {
 }
 
 void AiApp::startBle() {
+    if (!_aiSession) {
+        Serial.println("[AI] startBle skipped — AI app not open");
+        return;
+    }
     g_ai = this;
     // Soft re-enter: stack left alive after exit (deinit on UI caused lag/reboot).
     if (_bleReady && g_server && g_tx && g_rx) {
@@ -368,12 +371,11 @@ void AiApp::onEnter(HardwareManager &hw) {
     _dragLastY = -1;
     _dirty = true;
     _displayAsleep = false;
+    _aiSession = true;
     // Free shared SPI SD before BLE (Notes SoftAP / SD can share the bus).
     SdManager::instance().releaseForRadio(hw);
     delay(20);
     yield();
-    // Reattach UI to the already-running BLE session when present.
-    // Leaving AI keeps the phone link while the screen stays ON (calc ↔ AI).
     startBle();
     refreshBtStatus();
     Serial.printf("[AI] enter BLE thin-client connected=%d ready=%d\n",
@@ -381,11 +383,13 @@ void AiApp::onEnter(HardwareManager &hw) {
 }
 
 void AiApp::onExit() {
-    // Leave AI UI only. Keep Nordic UART session + advertising/link alive
-    // while the display is awake. Display sleep uses onDisplaySleep().
+    // Leaving AI must drop advertise + GATT so the phone cannot keep the watch awake.
     _view = View::MAIN;
     _dragLastY = -1;
-    Serial.printf("[AI] leave UI (BLE kept) connected=%d\n", _bleConnected ? 1 : 0);
+    _aiSession = false;
+    _resumeBleOnWake = false;
+    Serial.printf("[AI] leave UI → BLE soft-stop connected=%d\n", _bleConnected ? 1 : 0);
+    if (_bleReady) stopBle();
 }
 
 void AiApp::stopAllRadios() {
@@ -394,10 +398,9 @@ void AiApp::stopAllRadios() {
 }
 
 void AiApp::onDisplaySleep() {
-    // Button off + auto-timeout: radios must go fully quiet. Keeping a GATT peer
-    // while the panel is off was a major idle drain (~1 day battery).
+    // Button off + auto-timeout: radios must go fully quiet.
     _displayAsleep = true;
-    _resumeBleOnWake = _bleReady;
+    _resumeBleOnWake = _aiSession && _bleReady;
     if (!_bleReady) {
         Serial.println("[AI] display sleep: BLE already off");
         return;
@@ -405,17 +408,16 @@ void AiApp::onDisplaySleep() {
     Serial.println("[AI] display sleep: soft-stop BLE (radio off until wake)");
     stopBle();
     _displayAsleep = true; // keep sleep latch (stopBle only touches BLE flags)
-    _resumeBleOnWake = true;
 }
 
 void AiApp::onDisplayWake() {
     _displayAsleep = false;
-    if (!_resumeBleOnWake) {
-        Serial.println("[AI] display wake: no BLE session to restore");
+    if (!_resumeBleOnWake || !_aiSession) {
+        _resumeBleOnWake = false;
+        Serial.println("[AI] display wake: no AI session — BLE stays off");
         return;
     }
-    // Transparent resume: re-advertise so phone APK auto-reconnects (no manual tap).
-    // Chat text / UI screen state stay in RAM — only the radio link is rebuilt.
+    // User was in AI: re-advertise so the phone APK auto-reconnects (no manual tap).
     Serial.println("[AI] display wake: restore BLE advertise for APK reconnect");
     if (NimBLEDevice::getInitialized()) {
         NimBLEDevice::setPower(ESP_PWR_LVL_P3);

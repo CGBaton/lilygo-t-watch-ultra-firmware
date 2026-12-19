@@ -462,16 +462,16 @@ CalcApp::Val CalcApp::evalExpression(const char *expr) {
                 return makeDbl(kE);
             }
 
-            // Number literal (integer -> exact rational; decimal -> exact rational if <=6 dec digits)
-            if (isdigit(static_cast<unsigned char>(s[pos])) || s[pos] == '.') {
+            // Number literal: '.' or ',' decimals → exact rational when <=6 frac digits
+            if (isdigit(static_cast<unsigned char>(s[pos])) || s[pos] == '.' || s[pos] == ',') {
                 int start = pos;
                 bool hasDot = false;
                 int fracDigits = 0;
                 int64_t intVal = 0;
                 bool fitsRat = true;
 
-                while (isdigit(static_cast<unsigned char>(s[pos])) || s[pos] == '.') {
-                    if (s[pos] == '.') {
+                while (isdigit(static_cast<unsigned char>(s[pos])) || s[pos] == '.' || s[pos] == ',') {
+                    if (s[pos] == '.' || s[pos] == ',') {
                         if (hasDot) break;
                         hasDot = true;
                     } else {
@@ -493,6 +493,9 @@ CalcApp::Val CalcApp::evalExpression(const char *expr) {
                 if (n > 31) n = 31;
                 memcpy(tmp, s + start, n);
                 tmp[n] = '\0';
+                for (int i = 0; tmp[i]; ++i) {
+                    if (tmp[i] == ',') tmp[i] = '.';
+                }
                 return makeDbl(strtod(tmp, nullptr));
             }
 
@@ -512,37 +515,35 @@ CalcApp::Val CalcApp::evalExpression(const char *expr) {
 void CalcApp::formatResult() {
     if (!_lastVal.ok) {
         snprintf(_resultStr, sizeof(_resultStr), "ERR");
+        _resultDec[0] = '\0';
         return;
     }
 
-    if (_preferFraction) {
-        if (_lastVal.isRat) {
-            if (_lastVal.den == 1) {
-                snprintf(_resultStr, sizeof(_resultStr), "%lld", static_cast<long long>(_lastVal.num));
-            } else {
-                snprintf(_resultStr, sizeof(_resultStr), "%lld/%lld",
-                         static_cast<long long>(_lastVal.num),
-                         static_cast<long long>(_lastVal.den));
-            }
-            return;
-        }
-        int64_t fn = 0, fd = 1;
-        if (doubleToFraction(_lastVal.d, fn, fd, 10000)) {
-            if (fd == 1) {
-                snprintf(_resultStr, sizeof(_resultStr), "%lld", static_cast<long long>(fn));
-            } else {
-                snprintf(_resultStr, sizeof(_resultStr), "%lld/%lld",
-                         static_cast<long long>(fn), static_cast<long long>(fd));
-            }
-            return;
-        }
+    int64_t fn = 0, fd = 1;
+    bool haveFrac = false;
+    if (_lastVal.isRat) {
+        fn = _lastVal.num;
+        fd = _lastVal.den;
+        haveFrac = (fd != 0);
+    } else if (doubleToFraction(_lastVal.d, fn, fd, 10000)) {
+        haveFrac = true;
     }
 
-    if (_lastVal.isRat && _lastVal.den == 1) {
-        snprintf(_resultStr, sizeof(_resultStr), "%lld", static_cast<long long>(_lastVal.num));
-    } else {
-        formatDoubleClean(_lastVal.d, _resultStr, sizeof(_resultStr));
+    formatDoubleClean(_lastVal.d, _resultDec, sizeof(_resultDec));
+
+    // Exact non-integer: always show reduced fraction AND the numeric value.
+    if (haveFrac && fd != 1) {
+        snprintf(_resultStr, sizeof(_resultStr), "%lld/%lld = %s",
+                 static_cast<long long>(fn), static_cast<long long>(fd), _resultDec);
+        return;
     }
+
+    if (haveFrac && fd == 1) {
+        snprintf(_resultStr, sizeof(_resultStr), "%lld", static_cast<long long>(fn));
+        return;
+    }
+
+    snprintf(_resultStr, sizeof(_resultStr), "%s", _resultDec);
 }
 
 void CalcApp::appendToken(const char *tok) {
@@ -593,6 +594,7 @@ void CalcApp::doBackspace() {
 void CalcApp::doClear() {
     strcpy(_expr, "0");
     strcpy(_resultStr, "0");
+    strcpy(_resultDec, "0");
     _justEvaluated = false;
     _lastVal = Val{};
 }
@@ -622,10 +624,9 @@ void CalcApp::evaluateCurrent() {
         openP--;
     }
 
-    // If expression contains '/', default to showing exact fraction on evaluation
-    if (strchr(evalBuf, '/') != nullptr) {
-        _preferFraction = true;
-    }
+    // Evaluate fully (comma/dot decimals and a/b). Display shows reduced
+    // fraction AND decimal — never a reduced fraction alone.
+    _preferFraction = true;
 
     _lastVal = evalExpression(evalBuf);
     if (_lastVal.ok) {
@@ -946,9 +947,10 @@ void CalcApp::renderStdSci(Canvas &c, const ColorTheme &theme) {
     if (elen > 27) exprView = _expr + (elen - 27);
     c.drawTextRight(380, 78, exprView, 2, cMid, 1);
 
-    // Result line (large crisp scale 3, fallback scale 2 if >18 chars)
-    int rScale = (strlen(_resultStr) > 16) ? 2 : 3;
-    int rY = (rScale == 3) ? 114 : 120;
+    // Result: reduced fraction AND decimal when exact (e.g. 1/4 = 0.25)
+    size_t rlen = strlen(_resultStr);
+    int rScale = (rlen > 22) ? 1 : ((rlen > 14) ? 2 : 3);
+    int rY = (rScale == 3) ? 114 : ((rScale == 2) ? 120 : 124);
     c.drawTextRight(380, rY, _resultStr, rScale, cPrimary, 1);
 
     static const char *kStdKeys[24] = {
@@ -1019,29 +1021,34 @@ void CalcApp::renderNum(Canvas &c, const ColorTheme &theme) {
     c.fillChamferRect(16, 126, 378, 154, 12, cSurface);
     c.drawChamferRect(16, 126, 378, 154, 12, 2, cBorder);
 
-    char lcmLine[40], fracLine[24], multLine[44], gcdLine[20];
+    char lcmLine[40], fracLine[40], multLine[44], gcdLine[20];
     if (_valA == 0 || _valB == 0) {
         snprintf(lcmLine, sizeof(lcmLine), "LCM: --");
         snprintf(fracLine, sizeof(fracLine), "A/B: --");
         snprintf(multLine, sizeof(multLine), "ENTER A > 0 AND B > 0");
         snprintf(gcdLine, sizeof(gcdLine), "GCD: %llu", static_cast<unsigned long long>(_gcdAB));
-    } else if (_lcmOverflow) {
-        snprintf(lcmLine, sizeof(lcmLine), "LCM: OVERFLOW");
-        snprintf(fracLine, sizeof(fracLine), "%llu/%llu",
-                 static_cast<unsigned long long>(_valA / _gcdAB),
-                 static_cast<unsigned long long>(_valB / _gcdAB));
-        snprintf(multLine, sizeof(multLine), "A*%llu  B*%llu",
-                 static_cast<unsigned long long>(_valB / _gcdAB),
-                 static_cast<unsigned long long>(_valA / _gcdAB));
-        snprintf(gcdLine, sizeof(gcdLine), "GCD:%llu", static_cast<unsigned long long>(_gcdAB));
     } else {
-        snprintf(lcmLine, sizeof(lcmLine), "LCM:%llu", static_cast<unsigned long long>(_lcmAB));
-        snprintf(fracLine, sizeof(fracLine), "%llu/%llu",
-                 static_cast<unsigned long long>(_valA / _gcdAB),
-                 static_cast<unsigned long long>(_valB / _gcdAB));
+        uint64_t rn = _valA / _gcdAB;
+        uint64_t rd = _valB / _gcdAB;
+        char decBuf[20];
+        formatDoubleClean(static_cast<double>(_valA) / static_cast<double>(_valB),
+                          decBuf, sizeof(decBuf));
+        if (rd == 1) {
+            snprintf(fracLine, sizeof(fracLine), "%llu = %s",
+                     static_cast<unsigned long long>(rn), decBuf);
+        } else {
+            snprintf(fracLine, sizeof(fracLine), "%llu/%llu = %s",
+                     static_cast<unsigned long long>(rn),
+                     static_cast<unsigned long long>(rd), decBuf);
+        }
+        if (_lcmOverflow) {
+            snprintf(lcmLine, sizeof(lcmLine), "LCM: OVERFLOW");
+        } else {
+            snprintf(lcmLine, sizeof(lcmLine), "LCM:%llu", static_cast<unsigned long long>(_lcmAB));
+        }
         snprintf(multLine, sizeof(multLine), "A*%llu  B*%llu",
-                 static_cast<unsigned long long>(_valB / _gcdAB),
-                 static_cast<unsigned long long>(_valA / _gcdAB));
+                 static_cast<unsigned long long>(rd),
+                 static_cast<unsigned long long>(rn));
         snprintf(gcdLine, sizeof(gcdLine), "GCD:%llu", static_cast<unsigned long long>(_gcdAB));
     }
 

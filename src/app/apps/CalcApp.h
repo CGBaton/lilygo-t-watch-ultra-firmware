@@ -50,7 +50,8 @@ private:
     bool _justEvaluated = false;
 
     char _expr[96] = "0";
-    char _resultStr[48] = "0";
+    char _resultStr[64] = "0";
+    char _resultDec[24] = "0";
     Val _lastVal;
     Val _ansVal;
 
