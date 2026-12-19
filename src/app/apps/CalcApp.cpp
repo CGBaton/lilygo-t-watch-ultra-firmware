@@ -48,11 +48,19 @@ struct DispTok {
     char b[18] = {};
 };
 
+static bool endsWithDivSign(const char *t) {
+    size_t n = strlen(t);
+    return n >= 2 &&
+           static_cast<unsigned char>(t[n - 2]) == 0xC3 &&
+           static_cast<unsigned char>(t[n - 1]) == 0xB7;
+}
+
 static bool startsTerm(const DispTok *toks, int n) {
     if (n <= 0) return true;
     if (toks[n - 1].frac) return false;
     const char *t = toks[n - 1].a;
     if (!t[0]) return true;
+    if (endsWithDivSign(t)) return true;
     char last = t[strlen(t) - 1];
     return last == '+' || last == '-' || last == '*' || last == '/' ||
            last == '^' || last == '(' || last == 'R' || last == 'T';
@@ -100,8 +108,14 @@ static int tokenizeExpr(const char *s, DispTok *out, int maxTok) {
             if (s[q] == '-' && isDigitChar(s[q + 1])) {
                 // A minus after an operator starts a new negative fraction.
                 char prev = s[q - 1];
-                if (prev == '+' || prev == '-' || prev == '*' || prev == '/' ||
-                    prev == '^' || prev == '(') {
+                bool prevOp = prev == '+' || prev == '-' || prev == '*' || prev == '/' ||
+                              prev == '^' || prev == '(';
+                if (q >= 2 &&
+                    static_cast<unsigned char>(s[q - 2]) == 0xC3 &&
+                    static_cast<unsigned char>(prev) == 0xB7) {
+                    prevOp = true;
+                }
+                if (prevOp) {
                     nsign = true;
                     q++;
                 }
@@ -432,8 +446,10 @@ CalcApp::Val CalcApp::evalExpression(const char *expr) {
                 if (s[pos] == '*') {
                     pos++;
                     v = mul(v, parsePower());
-                } else if (s[pos] == '/') {
-                    pos++;
+                } else if (s[pos] == '/' ||
+                           (static_cast<unsigned char>(s[pos]) == 0xC3 &&
+                            static_cast<unsigned char>(s[pos + 1]) == 0xB7)) {
+                    pos += (s[pos] == '/') ? 1 : 2;
                     v = div(v, parsePower());
                 } else if (matchWord("RT")) {
                     // yRTx -> y-th root of x = x^(1/y)
@@ -666,8 +682,8 @@ void CalcApp::formatResult() {
 
     formatDoubleClean(_lastVal.d, _resultDec, sizeof(_resultDec));
 
-    // Exact non-integer: reduced stacked fraction AND the decimal value.
-    if (haveFrac && fd != 1) {
+    // Fraction entry only: reduced stacked fraction AND the decimal value.
+    if (_preferFraction && haveFrac && fd != 1) {
         _resNum = fn;
         _resDen = fd;
         _resFrac = true;
@@ -676,6 +692,12 @@ void CalcApp::formatResult() {
         return;
     }
 
+    // Normal ÷ and other arithmetic: decimal, or a plain integer.
+    if (_lastVal.isRat && _lastVal.den == 1) {
+        snprintf(_resultStr, sizeof(_resultStr), "%lld",
+                 static_cast<long long>(_lastVal.num));
+        return;
+    }
     if (haveFrac && fd == 1) {
         snprintf(_resultStr, sizeof(_resultStr), "%lld", static_cast<long long>(fn));
         return;
@@ -684,9 +706,28 @@ void CalcApp::formatResult() {
     snprintf(_resultStr, sizeof(_resultStr), "%s", _resultDec);
 }
 
+void CalcApp::beginFractionEntry() {
+    _preferFraction = true;
+    size_t len = strlen(_expr);
+    // FRAC after ÷ turns that division into a stacked fraction bar.
+    if (len >= 2 &&
+        static_cast<unsigned char>(_expr[len - 2]) == 0xC3 &&
+        static_cast<unsigned char>(_expr[len - 1]) == 0xB7) {
+        _expr[len - 2] = '/';
+        _expr[len - 1] = '\0';
+        _justEvaluated = false;
+        return;
+    }
+    bool endsDigit = len > 0 && _expr[len - 1] >= '0' && _expr[len - 1] <= '9';
+    if (_justEvaluated || endsDigit || strcmp(_expr, "0") == 0) {
+        appendToken("/");
+    }
+}
+
 void CalcApp::appendToken(const char *tok) {
     bool isOp = (strcmp(tok, "+") == 0 || strcmp(tok, "-") == 0 ||
                  strcmp(tok, "*") == 0 || strcmp(tok, "/") == 0 ||
+                 strcmp(tok, "\xC3\xB7") == 0 ||
                  strcmp(tok, "^") == 0 || strcmp(tok, "^2") == 0 ||
                  strcmp(tok, "!") == 0 || strcmp(tok, "%") == 0 ||
                  strcmp(tok, "RT") == 0);
@@ -726,7 +767,15 @@ void CalcApp::doBackspace() {
             return;
         }
     }
-    _expr[len - 1] = '\0';
+    // ÷ is a two-byte UTF-8 glyph; delete the whole sign.
+    if (len >= 2 &&
+        static_cast<unsigned char>(_expr[len - 2]) == 0xC3 &&
+        static_cast<unsigned char>(_expr[len - 1]) == 0xB7) {
+        _expr[len - 2] = '\0';
+    } else {
+        _expr[len - 1] = '\0';
+    }
+    if (_expr[0] == '\0') strcpy(_expr, "0");
 }
 
 void CalcApp::doClear() {
@@ -734,6 +783,7 @@ void CalcApp::doClear() {
     strcpy(_resultStr, "0");
     strcpy(_resultDec, "0");
     _resFrac = false;
+    _preferFraction = false;
     _justEvaluated = false;
     _lastVal = Val{};
 }
@@ -763,10 +813,8 @@ void CalcApp::evaluateCurrent() {
         openP--;
     }
 
-    // Evaluate fully (comma/dot decimals and a/b). Display shows reduced
-    // fraction AND decimal — never a reduced fraction alone.
-    _preferFraction = true;
-
+    // Evaluate fully. Stacked fraction + decimal only after FRAC / A/B entry.
+    // Normal ÷ stays a decimal result.
     _lastVal = evalExpression(evalBuf);
     if (_lastVal.ok) {
         _ansVal = _lastVal;
@@ -852,10 +900,8 @@ bool CalcApp::handleTouch(const TouchEvent &ev, HardwareManager &hw) {
 
 void CalcApp::handleStdSciTouch(int x, int y, HardwareManager &hw) {
     (void)hw;
-    // Tapping display box toggles F<>D if we have a valid value
+    // Display tap does not turn a decimal ÷ result into a fraction.
     if (rectHit(x, y, 16, 66, 378, 102)) {
-        _preferFraction = !_preferFraction;
-        formatResult();
         return;
     }
 
@@ -878,10 +924,10 @@ void CalcApp::handleStdSciTouch(int x, int y, HardwareManager &hw) {
             case 2:  appendToken("("); break;
             case 3:  appendToken(")"); break;
 
-            case 4:  _preferFraction = true; appendToken("/"); break; // a/b fraction bar
-            case 5:  _preferFraction = !_preferFraction; formatResult(); break; // F<>D
+            case 4:  beginFractionEntry(); break; // A/B stacked fraction entry
+            case 5:  beginFractionEntry(); break; // FRAC stacked division
             case 6:  doToggleSign(); break;
-            case 7:  appendToken("/"); break;
+            case 7:  _preferFraction = false; _resFrac = false; appendToken("\xC3\xB7"); break;
 
             case 8:  appendToken("7"); break;
             case 9:  appendToken("8"); break;
@@ -932,7 +978,7 @@ void CalcApp::handleStdSciTouch(int x, int y, HardwareManager &hw) {
             case 19: appendToken("CBRT("); break;
 
             case 20: appendToken("ANS"); break;
-            case 21: _preferFraction = !_preferFraction; formatResult(); break;
+            case 21: beginFractionEntry(); break;
             case 22: doToggleSign(); break;
             case 23: evaluateCurrent(); break;
         }
@@ -1079,16 +1125,26 @@ void CalcApp::renderStdSci(Canvas &c, const ColorTheme &theme) {
         c.drawText(58, 70, "FRAC", 1, cPrimary, 1);
     }
 
-    // Input: numeric fractions are stacked, never drawn as a/b.
-    DispTok toks[24];
-    int nt = tokenizeExpr(_expr, toks, 24);
-    int exprScale = 2;
-    if (exprTokensWidth(c, toks, nt, exprScale) > 300) exprScale = 1;
-    int drop = 0;
-    while (drop < nt - 1 && exprTokensWidth(c, toks + drop, nt - drop, exprScale) > 340) drop++;
-    drawExprTokens(c, 382, 96, toks + drop, nt - drop, exprScale, cMid);
+    // Stacked input only for A/B or FRAC entry. Normal ÷ stays one inline line.
+    if (_preferFraction) {
+        DispTok toks[24];
+        int nt = tokenizeExpr(_expr, toks, 24);
+        int exprScale = 2;
+        if (exprTokensWidth(c, toks, nt, exprScale) > 300) exprScale = 1;
+        int drop = 0;
+        while (drop < nt - 1 && exprTokensWidth(c, toks + drop, nt - drop, exprScale) > 340) drop++;
+        drawExprTokens(c, 382, 96, toks + drop, nt - drop, exprScale, cMid);
+    } else {
+        int exprScale = 2;
+        if (c.measureText(_expr, exprScale, 1) > 340) exprScale = 1;
+        const char *view = _expr;
+        while (view[0] && c.measureText(view, exprScale, 1) > 340) {
+            view += (static_cast<unsigned char>(view[0]) >= 0xC0) ? 2 : 1;
+        }
+        c.drawTextRight(382, 96 - glyphH(exprScale) / 2, view, exprScale, cMid, 1);
+    }
 
-    // Result: reduced stacked fraction AND decimal.
+    // Result: stacked fraction AND decimal only in fraction entry.
     if (!_lastVal.ok || !_resFrac) {
         const char *plain = (!_lastVal.ok) ? "ERR" : _resultStr;
         size_t rlen = strlen(plain);
@@ -1113,7 +1169,7 @@ void CalcApp::renderStdSci(Canvas &c, const ColorTheme &theme) {
 
     static const char *kStdKeys[24] = {
         "C",   "DEL", "(",   ")",
-        "A/B", "F-D", "+/-", "/",
+        "A/B", "FRAC", "+/-", "\xC3\xB7",
         "7",   "8",   "9",   "X",
         "4",   "5",   "6",   "-",
         "1",   "2",   "3",   "+",
@@ -1125,7 +1181,7 @@ void CalcApp::renderStdSci(Canvas &c, const ColorTheme &theme) {
         "X^Y", "X^2", "SQRT","YRT",
         "LOG", "LN",  "1/X", "N!",
         "PI",  "E",   "%",   "CBRT",
-        "ANS", "F-D", "+/-", "="
+        "ANS", "FRAC", "+/-", "="
     };
 
     const char **keys = (_mode == Mode::STD) ? kStdKeys : sciKeys;
@@ -1146,7 +1202,9 @@ void CalcApp::renderStdSci(Canvas &c, const ColorTheme &theme) {
             c.drawChamferRect(kx, ky, 89, 48, 9, isEq ? 2 : 1, brd);
 
             const char *lbl = keys[idx];
-            int sc = (strlen(lbl) >= 4) ? 2 : ((strlen(lbl) == 1 && _mode == Mode::STD && r >= 2) ? 3 : 2);
+            bool divKey = (static_cast<unsigned char>(lbl[0]) == 0xC3 &&
+                           static_cast<unsigned char>(lbl[1]) == 0xB7 && lbl[2] == '\0');
+            int sc = (strlen(lbl) >= 4) ? 2 : (((strlen(lbl) == 1 || divKey) && _mode == Mode::STD && r >= 1) ? 3 : 2);
             int ty = ky + (48 - 7 * sc) / 2;
             c.drawTextCentered(kx + 44, ty, lbl, sc, fg, 1);
         }

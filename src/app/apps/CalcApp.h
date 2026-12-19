@@ -30,6 +30,7 @@ private:
     void doToggleSign();
     void evaluateCurrent();
     void formatResult();
+    void beginFractionEntry();
 
     // Recursive-descent expression evaluator with exact rational + double support
     Val evalExpression(const char *expr);
