@@ -61,6 +61,7 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
     private static volatile int bestScore;
     private static volatile boolean sawNewContent;
     private static volatile ChromeAiAccessibilityService sInstance;
+    private static volatile long lastWebWakeMs;
 
     private final Handler pollHandler = new Handler(Looper.getMainLooper());
     private final Runnable pollRunnable = new Runnable() {
@@ -68,6 +69,9 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         public void run() {
             if (!capturing.get() || delivered.get()) return;
             try {
+                if (TextUtils.isEmpty(bestCandidate)) {
+                    wakeChromeWebContent();
+                }
                 scanAllWindows();
                 tryEmitIfStable();
             } catch (Exception ignored) {
@@ -1401,7 +1405,10 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
                 && !isAnswerHeader(selected, query) && !isUiChromeJunk(selected)) {
             candidate = finalizeAnswer(selected, query);
         }
-        if (TextUtils.isEmpty(candidate) || candidate.length() < MIN_ANSWER_LEN) return;
+        if (TextUtils.isEmpty(candidate) || candidate.length() < MIN_ANSWER_LEN) {
+            wakeChromeWebContent();
+            return;
+        }
         if (isStaleOrBaseline(candidate)) return;
 
         int score = scoreCandidate(candidate, query);
@@ -1416,6 +1423,86 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         bestCandidate = candidate;
         sawNewContent = true;
         MainActivity.onChromeCaptureProgress("краткий ответ · " + candidate.length() + " симв.");
+    }
+
+    /**
+     * Chrome often leaves the page tree empty until the web view is refreshed.
+     * Selection did this as a side effect; capture must wake the tree itself.
+     */
+    private void wakeChromeWebContent() {
+        long now = System.currentTimeMillis();
+        if (now - lastWebWakeMs < 1200) return;
+        lastWebWakeMs = now;
+        AccessibilityNodeInfo active = getRootInActiveWindow();
+        if (active != null) {
+            try {
+                wakeWebNode(active);
+            } finally {
+                active.recycle();
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 21) {
+            List<AccessibilityWindowInfo> windows = getWindows();
+            if (windows == null) return;
+            for (AccessibilityWindowInfo w : windows) {
+                if (w == null) continue;
+                AccessibilityNodeInfo root = w.getRoot();
+                if (root == null) continue;
+                try {
+                    CharSequence pkg = root.getPackageName();
+                    if (pkg != null && !isGoogleUiPackage(pkg.toString())) continue;
+                    wakeWebNode(root);
+                } finally {
+                    try { root.recycle(); } catch (Exception ignored) {}
+                }
+            }
+        }
+    }
+
+    private static void wakeWebNode(AccessibilityNodeInfo node) {
+        if (node == null) return;
+        try { node.refresh(); } catch (Exception ignored) {}
+        AccessibilityNodeInfo web = findWebContentNode(node);
+        if (web == null) return;
+        try {
+            web.refresh();
+            web.performAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS);
+            web.refresh();
+        } catch (Exception ignored) {
+        } finally {
+            if (web != node) {
+                try { web.recycle(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private static AccessibilityNodeInfo findWebContentNode(AccessibilityNodeInfo node) {
+        if (node == null) return null;
+        try {
+            CharSequence cls = node.getClassName();
+            CharSequence desc = node.getContentDescription();
+            String c = cls != null ? cls.toString() : "";
+            String d = desc != null ? desc.toString() : "";
+            if (c.contains("WebView") || d.contains("Веб-версия") || d.toLowerCase(Locale.ROOT).contains("web view")) {
+                return AccessibilityNodeInfo.obtain(node);
+            }
+        } catch (Exception ignored) {
+        }
+        int n = 0;
+        try { n = node.getChildCount(); } catch (Exception ignored) { return null; }
+        for (int i = 0; i < n; i++) {
+            AccessibilityNodeInfo child = null;
+            try { child = node.getChild(i); } catch (Exception ignored) { child = null; }
+            if (child == null) continue;
+            AccessibilityNodeInfo found = null;
+            try {
+                found = findWebContentNode(child);
+            } finally {
+                try { child.recycle(); } catch (Exception ignored) {}
+            }
+            if (found != null) return found;
+        }
+        return null;
     }
 
     private void collectFallbackWindows(List<UiFrag> frags) {
