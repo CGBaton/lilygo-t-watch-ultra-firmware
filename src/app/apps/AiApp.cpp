@@ -595,7 +595,7 @@ void AiApp::pollIncoming() {
         _dirty = true;
         Serial.println("[AI] BT disconnected");
     }
-    char localRx[768];
+    char localRx[4096];
     size_t localLen = 0;
     bool hadRx = false;
     portENTER_CRITICAL(&g_rxMux);
@@ -901,25 +901,23 @@ void AiApp::renderMain(Canvas &c, const ColorTheme &theme) {
     c.drawChamferRect(14, answerY, 382, answerH, 8, 1, dim);
 
     static constexpr int kAnsMaxCp = 29;
-    static constexpr int kAnsMaxLines = 64;
-    static char lines[kAnsMaxLines][96]; // room for Cyrillic UTF-8 (2+ bytes/cp)
     int lineCount = 0;
     if (_answer[0]) {
         size_t i = 0;
         size_t alen = strlen(_answer);
-        while (i < alen && lineCount < kAnsMaxLines) {
+        while (i < alen && lineCount < ANS_WRAP_LINES) {
             size_t bi = 0;
             int cps = 0;
-            while (i < alen && cps < kAnsMaxCp && bi + 4 < sizeof(lines[0])) {
+            while (i < alen && cps < kAnsMaxCp && bi + 4 < ANS_WRAP_BYTES) {
                 size_t cl = utf8CharLen(static_cast<uint8_t>(_answer[i]));
                 if (i + cl > alen) break;
-                if (bi + cl >= sizeof(lines[0])) break;
-                memcpy(lines[lineCount] + bi, _answer + i, cl);
+                if (bi + cl >= static_cast<size_t>(ANS_WRAP_BYTES)) break;
+                memcpy(_wrapLines[lineCount] + bi, _answer + i, cl);
                 bi += cl;
                 i += cl;
                 ++cps;
             }
-            lines[lineCount][bi] = '\0';
+            _wrapLines[lineCount][bi] = '\0';
             ++lineCount;
         }
     }
@@ -936,7 +934,7 @@ void AiApp::renderMain(Canvas &c, const ColorTheme &theme) {
         for (int row = 0; row < vis; ++row) {
             int li = _scrollY + row;
             if (li >= lineCount) break;
-            c.drawText(22, answerY + 14 + row * 22, lines[li], 2, pri, 1);
+            c.drawText(22, answerY + 14 + row * 22, _wrapLines[li], 2, pri, 1);
         }
     }
 

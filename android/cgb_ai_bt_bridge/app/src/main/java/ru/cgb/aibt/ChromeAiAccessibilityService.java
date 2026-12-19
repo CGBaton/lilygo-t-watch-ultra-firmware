@@ -34,13 +34,13 @@ import java.util.regex.Pattern;
 public class ChromeAiAccessibilityService extends AccessibilityService {
 
     private static final long POLL_MS = 350;
-    private static final long STABLE_MS = 2800;
+    private static final long STABLE_MS = 2200;
     private static final long MIN_WAIT_MS = 4000;
     private static final int MIN_ANSWER_LEN = 24;
     private static final int MIN_EMIT_LEN = 24;
-    /** Lead summary only — first lines of the newest AI reply (not the long bottom). */
-    private static final int TOP_LINES = 5;
-    private static final int TOP_MAX_CHARS = 480;
+    /** Full AI Mode reply. Watch answer buffer is 8000 bytes including NUL. */
+    private static final int MAX_ANSWER_UTF8 = 7900;
+    private static final int MAX_ANSWER_SCROLLS = 14;
 
     private static final Pattern URL_RE = Pattern.compile(
             "(?i)\\b((https?://|www\\.)\\S+|\\S+\\.(com|ru|org|net|io|html)(/\\S*)?)");
@@ -62,6 +62,11 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
     private static volatile boolean sawNewContent;
     private static volatile ChromeAiAccessibilityService sInstance;
     private static volatile long lastWebWakeMs;
+    private static final List<String> accLines = new ArrayList<>();
+    private static volatile boolean sawAnswerEnd;
+    private static volatile int scrollTries;
+    private static volatile long lastScrollMs;
+    private static volatile int stagnantScrolls;
 
     private final Handler pollHandler = new Handler(Looper.getMainLooper());
     private final Runnable pollRunnable = new Runnable() {
@@ -73,6 +78,7 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
                     wakeChromeWebContent();
                 }
                 scanAllWindows();
+                maybeScrollForRest();
                 tryEmitIfStable();
             } catch (Exception ignored) {
                 // Keep polling — a single bad tree walk must not stop capture.
@@ -221,6 +227,11 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         bestCandidate = "";
         bestScore = 0;
         sawNewContent = false;
+        sawAnswerEnd = false;
+        scrollTries = 0;
+        stagnantScrolls = 0;
+        lastScrollMs = 0;
+        synchronized (accLines) { accLines.clear(); }
         delivered.set(false);
         captureGen.incrementAndGet();
         captureStartedMs = System.currentTimeMillis();
@@ -1389,14 +1400,26 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
 
         String query = pendingQuery.get();
         List<String> lines = mergeFragsToLines(frags);
-        String candidate = lines.isEmpty() ? "" : finalizeAnswer(extractAnswer(lines, query), query);
+        if (containsAnswerEnd(lines, query)) sawAnswerEnd = true;
+        List<String> body = extractAnswerLines(lines, query);
+        mergeAccLines(body);
+        String candidate = accLines.isEmpty() ? "" : finalizeAnswer(joinLines(accLines), query);
+        if (TextUtils.isEmpty(candidate)) {
+            candidate = lines.isEmpty() ? "" : finalizeAnswer(extractAnswer(lines, query), query);
+        }
         if (TextUtils.isEmpty(candidate) || candidate.length() < MIN_ANSWER_LEN) {
             // Leaf walk found nothing usable — take parent/aggregated Chrome text.
             frags.clear();
             collectFallbackWindows(frags);
             lines = mergeFragsToLines(frags);
             if (!lines.isEmpty()) {
-                candidate = finalizeAnswer(extractAnswer(lines, query), query);
+                if (containsAnswerEnd(lines, query)) sawAnswerEnd = true;
+                mergeAccLines(extractAnswerLines(lines, query));
+                if (!accLines.isEmpty()) {
+                    candidate = finalizeAnswer(joinLines(accLines), query);
+                } else {
+                    candidate = finalizeAnswer(extractAnswer(lines, query), query);
+                }
             }
         }
         // Selection is only a fallback. Automatic scrape must not depend on it.
@@ -1597,7 +1620,103 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         long now = System.currentTimeMillis();
         if (now - captureStartedMs < MIN_WAIT_MS) return;
         if (now - lastChangeMs < STABLE_MS) return;
+        // Keep reading until the end of this reply, or scrolling stops adding text.
+        if (!sawAnswerEnd && scrollTries < MAX_ANSWER_SCROLLS && stagnantScrolls < 2) return;
         emitOnce(emit);
+    }
+
+    /** Scroll the AI Mode page so lines below the fold are captured too. */
+    private void maybeScrollForRest() {
+        if (!capturing.get() || delivered.get() || sawAnswerEnd) return;
+        if (TextUtils.isEmpty(bestCandidate) || bestCandidate.length() < MIN_ANSWER_LEN) return;
+        if (scrollTries >= MAX_ANSWER_SCROLLS || stagnantScrolls >= 2) return;
+        long now = System.currentTimeMillis();
+        if (now - lastChangeMs < 700) return;
+        if (now - lastScrollMs < 850) return;
+        int before;
+        synchronized (accLines) { before = accLines.size(); }
+        if (!scrollAnswerPage()) return;
+        lastScrollMs = now;
+        scrollTries++;
+        // The next scans merge newly revealed lines. If two scrolls add nothing, stop.
+        pollHandler.postDelayed(() -> {
+            if (!capturing.get() || delivered.get()) return;
+            int after;
+            synchronized (accLines) { after = accLines.size(); }
+            if (after <= before && !sawAnswerEnd) stagnantScrolls++;
+            else stagnantScrolls = 0;
+        }, 700);
+    }
+
+    private boolean scrollAnswerPage() {
+        if (Build.VERSION.SDK_INT < 24) return false;
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        int h = 1600;
+        int w = 800;
+        if (root != null) {
+            try {
+                Rect r = new Rect();
+                root.getBoundsInScreen(r);
+                if (r.height() > 200) h = r.height();
+                if (r.width() > 200) w = r.width();
+                AccessibilityNodeInfo scroller = findScrollable(root);
+                if (scroller != null) {
+                    try {
+                        if (scroller.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) {
+                            return true;
+                        }
+                    } finally {
+                        if (scroller != root) scroller.recycle();
+                    }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                root.recycle();
+            }
+        }
+        Path path = new Path();
+        float x = w * 0.50f;
+        path.moveTo(x, h * 0.72f);
+        path.lineTo(x, h * 0.32f);
+        GestureDescription.StrokeDescription stroke =
+                new GestureDescription.StrokeDescription(path, 0, 280);
+        GestureDescription gesture = new GestureDescription.Builder().addStroke(stroke).build();
+        try {
+            return dispatchGesture(gesture, null, null);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static AccessibilityNodeInfo findScrollable(AccessibilityNodeInfo node) {
+        if (node == null) return null;
+        AccessibilityNodeInfo best = null;
+        int bestArea = 0;
+        ArrayList<AccessibilityNodeInfo> stack = new ArrayList<>();
+        stack.add(AccessibilityNodeInfo.obtain(node));
+        while (!stack.isEmpty()) {
+            AccessibilityNodeInfo cur = stack.remove(stack.size() - 1);
+            try {
+                if (cur.isScrollable()) {
+                    Rect r = new Rect();
+                    cur.getBoundsInScreen(r);
+                    int area = Math.max(0, r.width()) * Math.max(0, r.height());
+                    if (area > bestArea && r.height() > 240) {
+                        if (best != null) best.recycle();
+                        best = AccessibilityNodeInfo.obtain(cur);
+                        bestArea = area;
+                    }
+                }
+                for (int i = 0; i < cur.getChildCount(); i++) {
+                    AccessibilityNodeInfo child = cur.getChild(i);
+                    if (child != null) stack.add(child);
+                }
+            } catch (Exception ignored) {
+            } finally {
+                cur.recycle();
+            }
+        }
+        return best;
     }
 
     private void emitOnce(String text) {
@@ -1682,13 +1801,16 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         }
         String s = nodeVisibleText(node);
         boolean header = isHeaderPhrase(s);
+        boolean zeroBox = r.left == 0 && r.top == 0 && r.right == 0 && r.bottom == 0;
         boolean onScreen = r.right > 0 && r.bottom > 40 && r.top >= 0;
-        boolean tiny = r.width() <= 8 || r.height() <= 8 || r.bottom <= 0;
-        boolean visible = r.width() > 2 && r.height() > 2 && r.bottom > 0;
+        boolean tiny = r.width() <= 8 || r.height() <= 8;
+        boolean visible = !zeroBox && r.width() > 2 && r.height() > 2;
         // Off-screen «Чат в режиме ИИ» titles sit at [0,0] and must not become
         // the start marker. The real reply header can be a tiny on-screen node.
+        // Keep sized nodes above or below the fold so a scrolled full answer
+        // can still be assembled.
         boolean headerAnchor = header && onScreen;
-        if (!s.isEmpty() && onScreen && (visible || headerAnchor) && (!tiny || headerAnchor)
+        if (!s.isEmpty() && (visible || headerAnchor) && (!tiny || headerAnchor)
                 && (allowParentText || !childText)) {
             out.add(new UiFrag(s, r.top, r.left, r.bottom, out.size()));
         }
@@ -1820,28 +1942,114 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
     }
 
     private static String extractAnswer(List<String> lines, String query) {
-        // Start at the first line of THIS AI Mode reply — never a later block.
-        int start = indexAfterThisAnswerHeader(lines, query);
+        return joinLines(extractAnswerLines(lines, query));
+    }
+
+    /** Lines of THIS reply, from the first line through the last line before the end controls. */
+    private static List<String> extractAnswerLines(List<String> lines, String query) {
         List<String> body = new ArrayList<>();
+        if (lines == null || lines.isEmpty()) return body;
+        int start = indexAfterThisAnswerHeader(lines, query);
         boolean started = false;
         for (int i = Math.max(0, start); i < lines.size(); i++) {
             String s = cleanLine(lines.get(i));
             if (s.isEmpty()) continue;
-            if (isAnswerHeader(s, query)) continue;
-            if (isSectionStop(s)) {
+            if (isAnswerHeader(s, query)) {
+                if (started) break;
+                continue;
+            }
+            if (isAnswerEnd(s) || isSectionStop(s) || isFollowUpChip(s)) {
                 if (started) break;
                 continue;
             }
             if (isUiChromeJunk(s)) continue;
-            if (isFollowUpChip(s)) continue;
             if (looksLikeSourceCard(s)) continue;
             if (looksLikeCodeOrHtml(s)) continue;
             if (isMostlyUrl(s)) continue;
             body.add(s);
             started = true;
-            if (body.size() >= TOP_LINES) break;
         }
-        return topLeadSummary(body, query);
+        return body;
+    }
+
+    private static boolean containsAnswerEnd(List<String> lines, String query) {
+        if (lines == null) return false;
+        int start = indexAfterThisAnswerHeader(lines, query);
+        boolean started = false;
+        for (int i = Math.max(0, start); i < lines.size(); i++) {
+            String s = cleanLine(lines.get(i));
+            if (s.isEmpty()) continue;
+            if (!started) {
+                if (!isAnswerHeader(s, query) && !isUiChromeJunk(s)) started = true;
+                continue;
+            }
+            if (isAnswerEnd(s) || isSectionStop(s)) return true;
+        }
+        return false;
+    }
+
+    private static boolean isAnswerEnd(String s) {
+        if (s == null) return false;
+        String l = s.toLowerCase(Locale.ROOT);
+        return l.contains("скопировать") || l.equals("поделиться") || l.contains("share")
+                || l.contains("экспортировать") || l.contains("другие действия")
+                || l.contains("об этом результате") || l.contains("about this result")
+                || l.contains("без персонализац") || l.equals("спросить")
+                || l.equals("ask") || l.contains("новый чат");
+    }
+
+    private static String joinLines(List<String> lines) {
+        if (lines == null || lines.isEmpty()) return "";
+        StringBuilder out = new StringBuilder();
+        synchronized (lines) {
+            for (String s : lines) {
+                if (TextUtils.isEmpty(s)) continue;
+                if (out.length() > 0) out.append(' ');
+                out.append(s);
+            }
+        }
+        return out.toString().trim();
+    }
+
+    private static void mergeAccLines(List<String> incoming) {
+        if (incoming == null || incoming.isEmpty()) return;
+        synchronized (accLines) {
+            if (accLines.isEmpty()) {
+                accLines.addAll(incoming);
+                return;
+            }
+            String lead = accLines.get(0);
+            String inLead = incoming.get(0);
+            boolean sameLead = lead.equals(inLead) || lead.startsWith(inLead) || inLead.startsWith(lead);
+            String have = joinLines(accLines);
+            String next = joinLines(incoming);
+            if (sameLead) {
+                if (next.length() > have.length()) {
+                    accLines.clear();
+                    accLines.addAll(incoming);
+                }
+                return;
+            }
+            int overlap = 0;
+            int max = Math.min(accLines.size(), incoming.size());
+            for (int k = max; k >= 1; k--) {
+                boolean match = true;
+                for (int i = 0; i < k; i++) {
+                    if (!accLines.get(accLines.size() - k + i).equals(incoming.get(i))) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) {
+                    overlap = k;
+                    break;
+                }
+            }
+            if (overlap <= 0) return;
+            for (int i = overlap; i < incoming.size(); i++) {
+                accLines.add(incoming.get(i));
+            }
+        }
     }
 
     /** First content line after the query / «Ответ в режиме ИИ» header of THIS reply. */
@@ -1897,27 +2105,22 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
                 || l.contains("чат в режиме ии");
     }
 
-    /** Leading summary of the newest reply: first ~5 prose lines / ~480 chars. */
+    /** Full reply text, capped only by the watch answer buffer. */
     private static String topLeadSummary(List<String> body, String query) {
-        if (body == null || body.isEmpty()) return "";
-        StringBuilder out = new StringBuilder();
-        int used = 0;
-        for (String s : body) {
-            if (TextUtils.isEmpty(s)) continue;
-            if (out.length() > 0) out.append(' ');
-            out.append(s);
-            used++;
-            if (used >= TOP_LINES || out.length() >= TOP_MAX_CHARS) break;
+        return capForWatch(stripQueryPrefix(joinLines(body), query));
+    }
+
+    private static String capForWatch(String s) {
+        if (s == null) return "";
+        byte[] utf8 = s.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        if (utf8.length <= MAX_ANSWER_UTF8) return s.trim();
+        int cut = s.length();
+        while (cut > 0 && s.substring(0, cut).getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MAX_ANSWER_UTF8) {
+            cut--;
         }
-        String s = stripQueryPrefix(out.toString().trim(), query);
-        if (s.length() > TOP_MAX_CHARS) {
-            // Cut on word boundary.
-            int cut = TOP_MAX_CHARS;
-            while (cut > TOP_MAX_CHARS - 40 && cut > 0 && s.charAt(cut - 1) != ' ') cut--;
-            if (cut < 40) cut = TOP_MAX_CHARS;
-            s = s.substring(0, Math.min(cut, s.length())).trim();
-        }
-        return s;
+        while (cut > 40 && cut < s.length() && s.charAt(cut - 1) != ' ') cut--;
+        if (cut < 40) cut = Math.min(s.length(), 40);
+        return s.substring(0, cut).trim();
     }
 
     private static String finalizeAnswer(String text, String query) {
@@ -1939,14 +2142,7 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         s = s.replaceAll("(?i)\\s*(источники|sources|related questions?)\\s*$", "").trim();
         if (looksLikeCodeOrHtml(s) || isMostlyUrl(s)) return "";
         if (letterRatio(s) < 0.45f && s.length() > 40) return "";
-        // Keep only the lead — never expand into a long essay on the watch.
-        if (s.length() > TOP_MAX_CHARS) {
-            int cut = TOP_MAX_CHARS;
-            while (cut > TOP_MAX_CHARS - 40 && cut > 0 && s.charAt(cut - 1) != ' ') cut--;
-            if (cut < 40) cut = Math.min(TOP_MAX_CHARS, s.length());
-            s = s.substring(0, cut).trim();
-        }
-        return s;
+        return capForWatch(s);
     }
 
     private static float letterRatio(String s) {

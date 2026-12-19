@@ -1591,8 +1591,8 @@ public class MainActivity extends AppCompatActivity {
             setStatus("ответ пойман");
             log("источник: google-search → Режим ИИ");
         });
-        // Chrome AI Mode: short top lead only (not long bottom detail).
-        return cleanupLlmLead(ans);
+        // Chrome AI Mode: the whole reply, from the first line through the last.
+        return cleanupLlmFull(ans);
     }
 
     /** Bring Chrome / Google app forward without opening a new AI search URL. */
@@ -1922,16 +1922,15 @@ public class MainActivity extends AppCompatActivity {
         return body;
     }
 
-    /** Short top summary for Chrome AI Mode (~5 lines / 480 chars). */
-    private static String cleanupLlmLead(String body) {
-        body = cleanupLlm(body);
+    /** Full Chrome AI Mode reply. Cap is the watch buffer, applied later in UTF-8. */
+    private static String cleanupLlmFull(String body) {
         if (body == null) return null;
-        final int max = 480;
-        if (body.length() <= max) return body;
-        int cut = max;
-        while (cut > max - 40 && cut > 0 && body.charAt(cut - 1) != ' ') cut--;
-        if (cut < 40) cut = max;
-        return body.substring(0, Math.min(cut, body.length())).trim();
+        body = body.trim();
+        if (body.length() < 1) return null;
+        body = body.replace("\\(", "").replace("\\)", "").replace("\\[", "").replace("\\]", "");
+        body = body.replaceAll("\\\\frac\\s*\\{([^}]*)\\}\\s*\\{([^}]*)\\}", "($1)/($2)");
+        body = body.replace("\\times", "*").replace("\\cdot", "*").replace("\\ne", "!=");
+        return body;
     }
 
     /** Wikipedia tuned for formulas/theorems — longer extract, skip bio pages. */

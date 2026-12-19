@@ -13,7 +13,7 @@
 class AiApp {
 public:
     static constexpr size_t MAX_QUERY  = 160;
-    static constexpr size_t MAX_ANSWER = 1800;
+    static constexpr size_t MAX_ANSWER = 8000;
 
     // Nordic UART Service (NUS) UUIDs — phone discovers CGB-AI
     static constexpr const char *BLE_ADV_NAME = "CGB-AI";
@@ -107,7 +107,7 @@ private:
     bool     _bleWaitAllowed = true;   // PROCESSES BLE WAIT toggle
 
     // RX line assembly (phone may fragment writes across BLE packets)
-    static constexpr size_t RX_ACC_CAP = 1536;
+    static constexpr size_t RX_ACC_CAP = 4096;
     char     _rxAcc[RX_ACC_CAP] = {};
     size_t   _rxAccLen = 0;
 
@@ -115,6 +115,11 @@ private:
     volatile bool _evtConnect = false;
     volatile bool _evtDisconnect = false;
     volatile bool _evtRx = false;
-    char     _rxPending[768] = {};
+    // Hold a burst of A: chunks until the UI thread drains them.
+    char     _rxPending[4096] = {};
     volatile size_t _rxPendingLen = 0;
+
+    static constexpr int ANS_WRAP_LINES = 180;
+    static constexpr int ANS_WRAP_BYTES = 96;
+    char     _wrapLines[ANS_WRAP_LINES][ANS_WRAP_BYTES] = {};
 };
