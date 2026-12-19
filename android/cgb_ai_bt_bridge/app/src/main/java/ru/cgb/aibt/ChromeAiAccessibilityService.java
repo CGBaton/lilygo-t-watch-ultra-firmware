@@ -36,8 +36,8 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
     private static final long POLL_MS = 350;
     private static final long STABLE_MS = 2800;
     private static final long MIN_WAIT_MS = 4000;
-    private static final int MIN_ANSWER_LEN = 40;
-    private static final int MIN_EMIT_LEN = 45;
+    private static final int MIN_ANSWER_LEN = 24;
+    private static final int MIN_EMIT_LEN = 24;
     /** Lead summary only — first lines of the newest AI reply (not the long bottom). */
     private static final int TOP_LINES = 5;
     private static final int TOP_MAX_CHARS = 480;
@@ -67,8 +67,12 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         @Override
         public void run() {
             if (!capturing.get() || delivered.get()) return;
-            scanAllWindows();
-            tryEmitIfStable();
+            try {
+                scanAllWindows();
+                tryEmitIfStable();
+            } catch (Exception ignored) {
+                // Keep polling — a single bad tree walk must not stop capture.
+            }
             if (capturing.get() && !delivered.get()) {
                 pollHandler.postDelayed(this, POLL_MS);
             }
@@ -217,9 +221,10 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         captureGen.incrementAndGet();
         captureStartedMs = System.currentTimeMillis();
         lastChangeMs = captureStartedMs;
-        if (TextUtils.isEmpty(baselineAnswer.get()) && !TextUtils.isEmpty(lastEmitted.get())) {
-            baselineAnswer.set(lastEmitted.get());
-        }
+        // Do not treat the previous watch reply as this page's baseline.
+        // beginCapture runs after «Режим ИИ» is already open, so the visible
+        // answer is the one we must send — including a repeated same question.
+        baselineAnswer.set("");
         capturing.set(true);
         ChromeAiAccessibilityService svc = sInstance;
         if (svc != null) {
@@ -291,8 +296,11 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         if (!capturing.get() || delivered.get() || event == null) return;
         CharSequence pkgCs = event.getPackageName();
         if (pkgCs != null && !isGoogleUiPackage(pkgCs.toString())) return;
-        scanAllWindows();
-        tryEmitIfStable();
+        try {
+            scanAllWindows();
+            tryEmitIfStable();
+        } catch (Exception ignored) {
+        }
     }
 
     @Override
@@ -1346,11 +1354,12 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
 
     private void scanAllWindows() {
         List<UiFrag> frags = new ArrayList<>();
+        String selected = "";
 
         AccessibilityNodeInfo active = getRootInActiveWindow();
         if (active != null) {
             try {
-                collectFrags(active, frags);
+                selected = longerText(selected, collectFrags(active, frags, false));
             } finally {
                 active.recycle();
             }
@@ -1366,32 +1375,81 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
                     try {
                         CharSequence pkg = root.getPackageName();
                         if (pkg != null && !isGoogleUiPackage(pkg.toString())) continue;
-                        collectFrags(root, frags);
+                        selected = longerText(selected, collectFrags(root, frags, false));
                     } finally {
-                        root.recycle();
+                        try { root.recycle(); } catch (Exception ignored) {}
                     }
                 }
             }
         }
 
-        List<String> lines = mergeFragsToLines(frags);
-        if (lines.isEmpty()) return;
         String query = pendingQuery.get();
-        String candidate = extractAnswer(lines, query);
-        candidate = finalizeAnswer(candidate, query);
+        List<String> lines = mergeFragsToLines(frags);
+        String candidate = lines.isEmpty() ? "" : finalizeAnswer(extractAnswer(lines, query), query);
+        if (TextUtils.isEmpty(candidate) || candidate.length() < MIN_ANSWER_LEN) {
+            // Leaf walk found nothing usable — take parent/aggregated Chrome text.
+            frags.clear();
+            collectFallbackWindows(frags);
+            lines = mergeFragsToLines(frags);
+            if (!lines.isEmpty()) {
+                candidate = finalizeAnswer(extractAnswer(lines, query), query);
+            }
+        }
+        // Selection is only a fallback. Automatic scrape must not depend on it.
+        if ((TextUtils.isEmpty(candidate) || candidate.length() < MIN_ANSWER_LEN)
+                && !TextUtils.isEmpty(selected) && selected.length() >= MIN_ANSWER_LEN
+                && !isAnswerHeader(selected, query) && !isUiChromeJunk(selected)) {
+            candidate = finalizeAnswer(selected, query);
+        }
         if (TextUtils.isEmpty(candidate) || candidate.length() < MIN_ANSWER_LEN) return;
         if (isStaleOrBaseline(candidate)) return;
 
         int score = scoreCandidate(candidate, query);
-        if (score < 40) return;
+        if (score < 24) return;
 
         long now = System.currentTimeMillis();
         if (!acceptLeadCandidate(candidate)) return;
+        if (!candidate.equals(bestCandidate)) {
+            lastChangeMs = now;
+        }
         bestScore = Math.max(bestScore, score);
         bestCandidate = candidate;
-        lastChangeMs = now;
         sawNewContent = true;
         MainActivity.onChromeCaptureProgress("краткий ответ · " + candidate.length() + " симв.");
+    }
+
+    private void collectFallbackWindows(List<UiFrag> frags) {
+        AccessibilityNodeInfo active = getRootInActiveWindow();
+        if (active != null) {
+            try {
+                collectFrags(active, frags, true);
+            } finally {
+                active.recycle();
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 21) {
+            List<AccessibilityWindowInfo> windows = getWindows();
+            if (windows != null) {
+                for (AccessibilityWindowInfo w : windows) {
+                    if (w == null) continue;
+                    AccessibilityNodeInfo root = w.getRoot();
+                    if (root == null) continue;
+                    try {
+                        CharSequence pkg = root.getPackageName();
+                        if (pkg != null && !isGoogleUiPackage(pkg.toString())) continue;
+                        collectFrags(root, frags, true);
+                    } finally {
+                        try { root.recycle(); } catch (Exception ignored) {}
+                    }
+                }
+            }
+        }
+    }
+
+    private static String longerText(String a, String b) {
+        if (TextUtils.isEmpty(a)) return b != null ? b : "";
+        if (TextUtils.isEmpty(b)) return a;
+        return b.length() > a.length() ? b : a;
     }
 
     /**
@@ -1423,11 +1481,8 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
     }
 
     private static boolean isStaleOrBaseline(String candidate) {
-        String prev = lastEmitted.get();
         String base = baselineAnswer.get();
-        if (!TextUtils.isEmpty(prev) && similarText(candidate, prev)) return true;
-        if (!TextUtils.isEmpty(base) && similarText(candidate, base)) return true;
-        return false;
+        return !TextUtils.isEmpty(base) && similarText(candidate, base);
     }
 
     private static boolean similarText(String a, String b) {
@@ -1499,51 +1554,102 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         }
     }
 
-    private static boolean childHasVisibleText(AccessibilityNodeInfo node) {
-        if (node == null) return false;
-        for (int i = 0; i < node.getChildCount(); i++) {
-            AccessibilityNodeInfo child = node.getChild(i);
+    /**
+     * One walk: read children first, keep a node only when descendants have no text.
+     * Never recycle a child before this node has finished reading the subtree.
+     * Returns any selected answer text found in the subtree (optional shortcut).
+     */
+    private static String collectFrags(AccessibilityNodeInfo node, List<UiFrag> out,
+                                       boolean allowParentText) {
+        if (node == null) return "";
+        String selected = readSelectedText(node);
+        int before = out.size();
+        int childCount = 0;
+        try {
+            childCount = node.getChildCount();
+        } catch (Exception ignored) {
+            childCount = 0;
+        }
+        for (int i = 0; i < childCount; i++) {
+            AccessibilityNodeInfo child = null;
+            try {
+                child = node.getChild(i);
+            } catch (Exception ignored) {
+                child = null;
+            }
             if (child == null) continue;
             try {
-                CharSequence t = child.getText();
-                if (t != null && cleanLine(t.toString()).length() > 0) return true;
+                selected = longerText(selected, collectFrags(child, out, allowParentText));
+            } catch (Exception ignored) {
             } finally {
-                child.recycle();
+                try { child.recycle(); } catch (Exception ignored) {}
             }
         }
-        return false;
+        boolean childText = out.size() > before;
+
+        Rect r = new Rect();
+        try {
+            node.getBoundsInScreen(r);
+        } catch (Exception e) {
+            return selected;
+        }
+        String s = nodeVisibleText(node);
+        boolean header = isHeaderPhrase(s);
+        boolean onScreen = r.right > 0 && r.bottom > 40 && r.top >= 0;
+        boolean tiny = r.width() <= 8 || r.height() <= 8 || r.bottom <= 0;
+        boolean visible = r.width() > 2 && r.height() > 2 && r.bottom > 0;
+        // Off-screen «Чат в режиме ИИ» titles sit at [0,0] and must not become
+        // the start marker. The real reply header can be a tiny on-screen node.
+        boolean headerAnchor = header && onScreen;
+        if (!s.isEmpty() && onScreen && (visible || headerAnchor) && (!tiny || headerAnchor)
+                && (allowParentText || !childText)) {
+            out.add(new UiFrag(s, r.top, r.left, r.bottom, out.size()));
+        }
+        return selected;
     }
 
-    private static void collectFrags(AccessibilityNodeInfo node, List<UiFrag> out) {
-        if (node == null) return;
-        Rect r = new Rect();
-        node.getBoundsInScreen(r);
-        boolean visible = r.width() > 2 && r.height() > 2 && r.bottom > 0;
-        CharSequence t = node.getText();
-        String s = t != null ? cleanLine(t.toString()) : "";
-        if (s.isEmpty()) {
+    private static String nodeVisibleText(AccessibilityNodeInfo node) {
+        if (node == null) return "";
+        try {
+            CharSequence t = node.getText();
+            String s = t != null ? cleanLine(t.toString()) : "";
+            if (!s.isEmpty()) return s;
             CharSequence d = node.getContentDescription();
             CharSequence cls = node.getClassName();
             String c = cls != null ? cls.toString() : "";
             boolean textish = c.contains("TextView") || c.endsWith(".View");
             boolean button = c.contains("Button");
             if (d != null && textish && !button) {
-                s = cleanLine(d.toString());
+                return cleanLine(d.toString());
             }
+        } catch (Exception ignored) {
         }
-        // Leaf text only — parent aggregates scramble wrapped AI Mode sentences.
-        if (visible && !s.isEmpty() && !childHasVisibleText(node)) {
-            out.add(new UiFrag(s, r.top, r.left, r.bottom, out.size()));
-        }
-        for (int i = 0; i < node.getChildCount(); i++) {
-            AccessibilityNodeInfo child = node.getChild(i);
-            if (child == null) continue;
-            try {
-                collectFrags(child, out);
-            } finally {
-                child.recycle();
+        return "";
+    }
+
+    private static String readSelectedText(AccessibilityNodeInfo node) {
+        if (node == null) return "";
+        try {
+            int start = node.getTextSelectionStart();
+            int end = node.getTextSelectionEnd();
+            CharSequence t = node.getText();
+            if (t == null) return "";
+            String s = t.toString();
+            if (start >= 0 && end > start && end <= s.length()) {
+                String sel = cleanLine(s.substring(start, end));
+                if (sel.length() >= MIN_ANSWER_LEN) return sel;
             }
+        } catch (Exception ignored) {
         }
+        return "";
+    }
+
+    private static boolean isHeaderPhrase(String s) {
+        if (s == null || s.isEmpty()) return false;
+        String l = s.toLowerCase(Locale.ROOT);
+        return l.contains("исходный запрос")
+                || l.contains("ответ в режиме ии")
+                || l.contains("чат в режиме ии");
     }
 
     /** Visual top-to-bottom lines. Short AI Mode fragments on one row become one line. */
@@ -1551,40 +1657,79 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         List<String> lines = new ArrayList<>();
         if (frags == null || frags.isEmpty()) return lines;
         List<UiFrag> ordered = new ArrayList<>(frags);
+        // Sort by bottom so a wrapped continuation whose bounds start on the
+        // first line is placed after that first visual line, not inside it.
         ordered.sort((a, b) -> {
+            int db = Integer.compare(a.bottom, b.bottom);
+            if (db != 0) return db;
+            int dx = Integer.compare(a.left, b.left);
+            if (dx != 0) return dx;
             int dy = Integer.compare(a.top, b.top);
-            if (dy != 0) return dy;
+            return dy != 0 ? dy : Integer.compare(a.order, b.order);
+        });
+        List<UiFrag> row = new ArrayList<>();
+        int rowTop = Integer.MIN_VALUE;
+        int rowBottom = Integer.MIN_VALUE;
+        int rowH = 0;
+        Set<String> seenFrag = new HashSet<>();
+        for (UiFrag f : ordered) {
+            String key = f.top + "|" + f.left + "|" + f.bottom + "|" + f.text;
+            if (!seenFrag.add(key)) continue;
+            boolean sameRow = !row.isEmpty() && sameVisualRow(f, rowTop, rowBottom, rowH);
+            if (!sameRow) {
+                if (!row.isEmpty()) lines.add(joinRow(row));
+                row.clear();
+                row.add(f);
+                rowTop = f.top;
+                rowBottom = f.bottom;
+                rowH = Math.max(1, f.bottom - f.top);
+            } else {
+                row.add(f);
+                rowTop = Math.min(rowTop, f.top);
+                rowBottom = Math.max(rowBottom, f.bottom);
+                rowH = Math.max(rowH, f.bottom - f.top);
+            }
+        }
+        if (!row.isEmpty()) lines.add(joinRow(row));
+        return lines;
+    }
+
+    private static boolean sameVisualRow(UiFrag f, int rowTop, int rowBottom, int rowH) {
+        int fh = Math.max(1, f.bottom - f.top);
+        int overlapTop = Math.max(f.top, rowTop);
+        int overlapBot = Math.min(f.bottom, rowBottom);
+        int overlap = Math.max(0, overlapBot - overlapTop);
+        int shortH = Math.min(fh, Math.max(1, rowH));
+        if (overlap < Math.max(8, (int) (0.45f * shortH))) return false;
+        // A tall wrapped node that starts on this line but ends far below is the
+        // next line, even though Chrome reports the same top.
+        if (fh > rowH * 1.45f && f.bottom > rowBottom + 18) return false;
+        if (rowH > fh * 1.45f && rowBottom > f.bottom + 18) return false;
+        int fCy = (f.top + f.bottom) / 2;
+        int rowCy = (rowTop + rowBottom) / 2;
+        if (Math.abs(fCy - rowCy) <= 28) return true;
+        return Math.abs(f.bottom - rowBottom) <= 20;
+    }
+
+    private static String joinRow(List<UiFrag> row) {
+        List<UiFrag> ordered = new ArrayList<>(row);
+        ordered.sort((a, b) -> {
             int dx = Integer.compare(a.left, b.left);
             return dx != 0 ? dx : Integer.compare(a.order, b.order);
         });
-        StringBuilder row = new StringBuilder();
-        int rowTop = Integer.MIN_VALUE;
-        int rowBottom = Integer.MIN_VALUE;
-        Set<String> seenFrag = new HashSet<>();
+        StringBuilder sb = new StringBuilder();
         for (UiFrag f : ordered) {
-            String key = f.top + "|" + f.left + "|" + f.text;
-            if (!seenFrag.add(key)) continue;
-            boolean sameRow = row.length() > 0 && Math.abs(f.top - rowTop) <= 22;
-            if (!sameRow) {
-                if (row.length() > 0) lines.add(cleanLine(row.toString()));
-                row.setLength(0);
-                rowTop = f.top;
-                rowBottom = f.bottom;
-            } else {
-                rowBottom = Math.max(rowBottom, f.bottom);
-            }
-            if (row.length() > 0) {
-                char last = row.charAt(row.length() - 1);
+            if (sb.length() > 0) {
+                char last = sb.charAt(sb.length() - 1);
                 char first = f.text.charAt(0);
                 if (last != ' ' && first != ' ' && first != '.' && first != ','
                         && first != ':' && first != ';' && first != ')' && first != '»') {
-                    row.append(' ');
+                    sb.append(' ');
                 }
             }
-            row.append(f.text);
+            sb.append(f.text);
         }
-        if (row.length() > 0) lines.add(cleanLine(row.toString()));
-        return lines;
+        return cleanLine(sb.toString());
     }
 
     private static String extractAnswer(List<String> lines, String query) {
@@ -1615,26 +1760,42 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
     /** First content line after the query / «Ответ в режиме ИИ» header of THIS reply. */
     private static int indexAfterThisAnswerHeader(List<String> lines, String query) {
         if (lines == null || lines.isEmpty()) return 0;
+        int replyHeader = -1;
+        for (int i = 0; i < lines.size(); i++) {
+            String s = cleanLine(lines.get(i));
+            String l = s.toLowerCase(Locale.ROOT);
+            if (l.contains("исходный запрос") || l.contains("ответ в режиме ии")) {
+                replyHeader = i;
+                break;
+            }
+        }
+        if (replyHeader >= 0) {
+            int start = replyHeader + 1;
+            while (start < lines.size() && isAnswerHeader(cleanLine(lines.get(start)), query)) {
+                start++;
+            }
+            return start;
+        }
         int header = -1;
         boolean inHeader = false;
         for (int i = 0; i < lines.size(); i++) {
             String s = cleanLine(lines.get(i));
             if (isAnswerHeader(s, query)) {
-                // Only the first header cluster of THIS reply. A later status
-                // line such as "Ответ от режима ИИ готов" must not move the start.
+                // Query echo cluster only when the reply header node is missing.
                 if (header < 0 || inHeader) {
                     header = i;
                     inHeader = true;
                 }
                 continue;
             }
-            if (inHeader) return header + 1;
+            if (inHeader) return i;
         }
         if (header >= 0) return header + 1;
         // No header: first real prose after the AI Mode tabs, still from the top.
         for (int i = 0; i < lines.size(); i++) {
             String s = cleanLine(lines.get(i));
             if (s.isEmpty() || isUiChromeJunk(s) || isAnswerHeader(s, query)) continue;
+            if (isMostlyUrl(s) || s.toLowerCase(Locale.ROOT).startsWith("google.com/")) continue;
             if (s.length() >= 12) return i;
         }
         return 0;
@@ -1855,7 +2016,9 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         }
         if (l.startsWith("http://") || l.startsWith("https://") || l.startsWith("www.")) return true;
         if (l.contains("google app") || l.contains("открыть в приложении")
-                || l.equals("новый чат") || l.equals("new chat")) {
+                || l.equals("новый чат") || l.equals("new chat")
+                || l.contains("главная страница google")
+                || l.startsWith("google.com/")) {
             return true;
         }
         if (l.contains("скопировать") || l.contains("персонализац")
