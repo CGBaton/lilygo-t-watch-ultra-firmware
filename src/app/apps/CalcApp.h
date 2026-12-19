@@ -52,6 +52,9 @@ private:
     char _expr[96] = "0";
     char _resultStr[64] = "0";
     char _resultDec[24] = "0";
+    int64_t _resNum = 0;
+    int64_t _resDen = 1;
+    bool _resFrac = false;
     Val _lastVal;
     Val _ansVal;
 

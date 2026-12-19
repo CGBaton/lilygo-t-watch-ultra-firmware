@@ -17,6 +17,138 @@ static bool rectHit(int x, int y, int rx, int ry, int rw, int rh) {
     return x >= rx && x < rx + rw && y >= ry && y < ry + rh;
 }
 
+static bool isDigitChar(char c) { return c >= '0' && c <= '9'; }
+
+static int glyphH(int scale) { return 7 * scale; }
+
+// Stacked fraction: numerator, bar, denominator. Returns drawn width.
+static int stackedFracWidth(const Canvas &c, const char *num, const char *den, int scale) {
+    int nw = c.measureText(num && num[0] ? num : " ", scale, 1);
+    int dw = c.measureText(den && den[0] ? den : " ", scale, 1);
+    int w = nw > dw ? nw : dw;
+    return w + 6;
+}
+
+static int drawStackedFrac(Canvas &c, int x, int midY, const char *num, const char *den,
+                           int scale, uint16_t color) {
+    const char *n = (num && num[0]) ? num : " ";
+    const char *d = (den && den[0]) ? den : " ";
+    int w = stackedFracWidth(c, n, d, scale);
+    int gh = glyphH(scale);
+    int barY = midY;
+    c.drawTextCentered(x + w / 2, barY - 3 - gh, n, scale, color, 1);
+    c.fillRect(x + 1, barY, w - 2, scale >= 2 ? 2 : 1, color);
+    c.drawTextCentered(x + w / 2, barY + 4, d, scale, color, 1);
+    return w;
+}
+
+struct DispTok {
+    bool frac = false;
+    char a[18] = {};
+    char b[18] = {};
+};
+
+static bool startsTerm(const DispTok *toks, int n) {
+    if (n <= 0) return true;
+    if (toks[n - 1].frac) return false;
+    const char *t = toks[n - 1].a;
+    if (!t[0]) return true;
+    char last = t[strlen(t) - 1];
+    return last == '+' || last == '-' || last == '*' || last == '/' ||
+           last == '^' || last == '(' || last == 'R' || last == 'T';
+}
+
+static int tokenizeExpr(const char *s, DispTok *out, int maxTok) {
+    int n = 0;
+    int i = 0;
+    while (s[i] && n < maxTok) {
+        bool neg = false;
+        int p = i;
+        if (s[p] == '-' && isDigitChar(s[p + 1]) && startsTerm(out, n)) {
+            neg = true;
+            p++;
+        }
+        if (isDigitChar(s[p])) {
+            int num0 = neg ? i : p;
+            while (isDigitChar(s[p])) p++;
+            if (s[p] == '/' && (isDigitChar(s[p + 1]) || s[p + 1] == '\0')) {
+                DispTok &tk = out[n++];
+                tk.frac = true;
+                int nl = p - num0;
+                if (nl > 17) nl = 17;
+                memcpy(tk.a, s + num0, nl);
+                tk.a[nl] = '\0';
+                p++; // slash
+                int den0 = p;
+                while (isDigitChar(s[p])) p++;
+                int dl = p - den0;
+                if (dl > 17) dl = 17;
+                memcpy(tk.b, s + den0, dl);
+                tk.b[dl] = '\0';
+                i = p;
+                continue;
+            }
+        }
+        // Plain run until the next stackable fraction.
+        DispTok &tk = out[n++];
+        tk.frac = false;
+        int start = i;
+        i++;
+        while (s[i]) {
+            int q = i;
+            bool nsign = false;
+            if (s[q] == '-' && isDigitChar(s[q + 1])) {
+                // A minus after an operator starts a new negative fraction.
+                char prev = s[q - 1];
+                if (prev == '+' || prev == '-' || prev == '*' || prev == '/' ||
+                    prev == '^' || prev == '(') {
+                    nsign = true;
+                    q++;
+                }
+            }
+            if (isDigitChar(s[q])) {
+                int r = q;
+                while (isDigitChar(s[r])) r++;
+                if (s[r] == '/' && (isDigitChar(s[r + 1]) || s[r + 1] == '\0')) break;
+            }
+            (void)nsign;
+            i++;
+        }
+        int len = i - start;
+        if (len > 17) {
+            start = i - 17;
+            len = 17;
+        }
+        memcpy(tk.a, s + start, len);
+        tk.a[len] = '\0';
+    }
+    return n;
+}
+
+static int exprTokensWidth(const Canvas &c, const DispTok *toks, int n, int scale) {
+    int w = 0;
+    for (int i = 0; i < n; ++i) {
+        if (toks[i].frac) w += stackedFracWidth(c, toks[i].a, toks[i].b, scale) + 2;
+        else w += c.measureText(toks[i].a, scale, 1) + 2;
+    }
+    return w;
+}
+
+static void drawExprTokens(Canvas &c, int rightX, int midY, const DispTok *toks, int n,
+                           int scale, uint16_t color) {
+    int w = exprTokensWidth(c, toks, n, scale);
+    int x = rightX - w;
+    int gh = glyphH(scale);
+    for (int i = 0; i < n; ++i) {
+        if (toks[i].frac) {
+            x += drawStackedFrac(c, x, midY, toks[i].a, toks[i].b, scale, color) + 2;
+        } else {
+            c.drawText(x, midY - gh / 2, toks[i].a, scale, color, 1);
+            x += c.measureText(toks[i].a, scale, 1) + 2;
+        }
+    }
+}
+
 static int collectDivisors(uint64_t n, uint32_t *out, int maxCount) {
     if (n == 0 || n > 0xFFFFFFFFULL) return 0;
     uint32_t small[128];
@@ -513,6 +645,9 @@ CalcApp::Val CalcApp::evalExpression(const char *expr) {
 }
 
 void CalcApp::formatResult() {
+    _resFrac = false;
+    _resNum = 0;
+    _resDen = 1;
     if (!_lastVal.ok) {
         snprintf(_resultStr, sizeof(_resultStr), "ERR");
         _resultDec[0] = '\0';
@@ -531,8 +666,11 @@ void CalcApp::formatResult() {
 
     formatDoubleClean(_lastVal.d, _resultDec, sizeof(_resultDec));
 
-    // Exact non-integer: always show reduced fraction AND the numeric value.
+    // Exact non-integer: reduced stacked fraction AND the decimal value.
     if (haveFrac && fd != 1) {
+        _resNum = fn;
+        _resDen = fd;
+        _resFrac = true;
         snprintf(_resultStr, sizeof(_resultStr), "%lld/%lld = %s",
                  static_cast<long long>(fn), static_cast<long long>(fd), _resultDec);
         return;
@@ -595,6 +733,7 @@ void CalcApp::doClear() {
     strcpy(_expr, "0");
     strcpy(_resultStr, "0");
     strcpy(_resultDec, "0");
+    _resFrac = false;
     _justEvaluated = false;
     _lastVal = Val{};
 }
@@ -714,19 +853,19 @@ bool CalcApp::handleTouch(const TouchEvent &ev, HardwareManager &hw) {
 void CalcApp::handleStdSciTouch(int x, int y, HardwareManager &hw) {
     (void)hw;
     // Tapping display box toggles F<>D if we have a valid value
-    if (rectHit(x, y, 16, 68, 378, 86)) {
+    if (rectHit(x, y, 16, 66, 378, 102)) {
         _preferFraction = !_preferFraction;
         formatResult();
         return;
     }
 
-    // 6x4 Keypad grid: x = 16 + col*96 (w=89), y = 166 + row*54 (h=48)
+    // 6x4 Keypad grid: x = 16 + col*96 (w=89), y = 172 + row*54 (h=48)
     int col = -1, row = -1;
     for (int c = 0; c < 4; ++c) {
         if (x >= 16 + c * 96 && x < 16 + c * 96 + 89) { col = c; break; }
     }
     for (int r = 0; r < 6; ++r) {
-        if (y >= 166 + r * 54 && y < 166 + r * 54 + 48) { row = r; break; }
+        if (y >= 172 + r * 54 && y < 172 + r * 54 + 48) { row = r; break; }
     }
     if (col < 0 || row < 0) return;
 
@@ -812,10 +951,10 @@ void CalcApp::handleNumTouch(int x, int y, HardwareManager &hw) {
         return;
     }
 
-    // 4 sub-tabs inside result card (y = 184..214)
+    // 4 sub-tabs inside result card (y = 192..218)
     for (int i = 0; i < 4; ++i) {
         int sx = 22 + i * 92;
-        if (rectHit(x, y, sx, 182, 88, 32)) {
+        if (rectHit(x, y, sx, 190, 88, 32)) {
             _numTab = static_cast<NumSubTab>(i);
             _divPage = 0;
             return;
@@ -823,7 +962,7 @@ void CalcApp::handleNumTouch(int x, int y, HardwareManager &hw) {
     }
 
     // Tap divisor text area to advance page
-    if (rectHit(x, y, 16, 216, 378, 66)) {
+    if (rectHit(x, y, 16, 224, 378, 60)) {
         if (_divTotalPages > 1) {
             _divPage = (_divPage + 1) % _divTotalPages;
         }
@@ -931,27 +1070,46 @@ void CalcApp::renderStdSci(Canvas &c, const ColorTheme &theme) {
     const uint16_t cSurface = Canvas::rgbScaled(theme.primary, 20);
     const uint16_t cOpSurf  = Canvas::rgbScaled(theme.primary, 36);
 
-    // Display panel (x=16, y=68, w=378, h=86)
-    c.fillChamferRect(16, 68, 378, 86, 12, cSurface);
-    c.drawChamferRect(16, 68, 378, 86, 12, 2, cBorder);
+    // Display panel, tall enough for stacked fractions.
+    c.fillChamferRect(16, 66, 378, 102, 12, cSurface);
+    c.drawChamferRect(16, 66, 378, 102, 12, 2, cBorder);
 
-    // Mode indicators (top-left of display)
-    c.drawText(28, 76, _degMode ? "DEG" : "RAD", 1, cDim, 1);
+    c.drawText(28, 70, _degMode ? "DEG" : "RAD", 1, cDim, 1);
     if (_preferFraction) {
-        c.drawText(58, 76, "FRAC", 1, cPrimary, 1);
+        c.drawText(58, 70, "FRAC", 1, cPrimary, 1);
     }
 
-    // Expression line (tail-trimmed to 28 chars so latest input is always visible)
-    const char *exprView = _expr;
-    size_t elen = strlen(_expr);
-    if (elen > 27) exprView = _expr + (elen - 27);
-    c.drawTextRight(380, 78, exprView, 2, cMid, 1);
+    // Input: numeric fractions are stacked, never drawn as a/b.
+    DispTok toks[24];
+    int nt = tokenizeExpr(_expr, toks, 24);
+    int exprScale = 2;
+    if (exprTokensWidth(c, toks, nt, exprScale) > 300) exprScale = 1;
+    int drop = 0;
+    while (drop < nt - 1 && exprTokensWidth(c, toks + drop, nt - drop, exprScale) > 340) drop++;
+    drawExprTokens(c, 382, 96, toks + drop, nt - drop, exprScale, cMid);
 
-    // Result: reduced fraction AND decimal when exact (e.g. 1/4 = 0.25)
-    size_t rlen = strlen(_resultStr);
-    int rScale = (rlen > 22) ? 1 : ((rlen > 14) ? 2 : 3);
-    int rY = (rScale == 3) ? 114 : ((rScale == 2) ? 120 : 124);
-    c.drawTextRight(380, rY, _resultStr, rScale, cPrimary, 1);
+    // Result: reduced stacked fraction AND decimal.
+    if (!_lastVal.ok || !_resFrac) {
+        const char *plain = (!_lastVal.ok) ? "ERR" : _resultStr;
+        size_t rlen = strlen(plain);
+        int rScale = (rlen > 16) ? 2 : 3;
+        c.drawTextRight(382, 138, plain, rScale, cPrimary, 1);
+    } else {
+        char numBuf[20];
+        char denBuf[20];
+        snprintf(numBuf, sizeof(numBuf), "%lld", static_cast<long long>(_resNum));
+        snprintf(denBuf, sizeof(denBuf), "%lld", static_cast<long long>(_resDen));
+        int scale = (strlen(numBuf) > 4 || strlen(denBuf) > 4) ? 2 : 3;
+        char decBuf[28];
+        snprintf(decBuf, sizeof(decBuf), "= %s", _resultDec);
+        int decW = c.measureText(decBuf, 2, 1);
+        int fracW = stackedFracWidth(c, numBuf, denBuf, scale);
+        int total = fracW + 8 + decW;
+        int x = 382 - total;
+        if (x < 70) x = 70;
+        drawStackedFrac(c, x, 140, numBuf, denBuf, scale, cPrimary);
+        c.drawText(x + fracW + 8, 134, decBuf, 2, cPrimary, 1);
+    }
 
     static const char *kStdKeys[24] = {
         "C",   "DEL", "(",   ")",
@@ -976,7 +1134,7 @@ void CalcApp::renderStdSci(Canvas &c, const ColorTheme &theme) {
         for (int col = 0; col < 4; ++col) {
             int idx = r * 4 + col;
             int kx = 16 + col * 96;
-            int ky = 166 + r * 54;
+            int ky = 172 + r * 54;
             bool isEq = (idx == 23);
             bool isAccentKey = (_mode == Mode::STD && (col == 3 || r <= 1)) ||
                                (_mode == Mode::SCI && (idx == 0 || idx == 3 || idx == 7));
@@ -1017,9 +1175,9 @@ void CalcApp::renderNum(Canvas &c, const ColorTheme &theme) {
     int scB = (strlen(_numBStr) > 7) ? 2 : 3;
     c.drawTextRight(382, scB == 3 ? 84 : 90, _numBStr, scB, cPrimary, 1);
 
-    // Results summary card (x=16, y=126, w=378, h=154)
-    c.fillChamferRect(16, 126, 378, 154, 12, cSurface);
-    c.drawChamferRect(16, 126, 378, 154, 12, 2, cBorder);
+    // Results summary card (x=16, y=126, w=378, h=158)
+    c.fillChamferRect(16, 126, 378, 158, 12, cSurface);
+    c.drawChamferRect(16, 126, 378, 158, 12, 2, cBorder);
 
     char lcmLine[40], fracLine[40], multLine[44], gcdLine[20];
     if (_valA == 0 || _valB == 0) {
@@ -1037,9 +1195,7 @@ void CalcApp::renderNum(Canvas &c, const ColorTheme &theme) {
             snprintf(fracLine, sizeof(fracLine), "%llu = %s",
                      static_cast<unsigned long long>(rn), decBuf);
         } else {
-            snprintf(fracLine, sizeof(fracLine), "%llu/%llu = %s",
-                     static_cast<unsigned long long>(rn),
-                     static_cast<unsigned long long>(rd), decBuf);
+            fracLine[0] = '\0';
         }
         if (_lcmOverflow) {
             snprintf(lcmLine, sizeof(lcmLine), "LCM: OVERFLOW");
@@ -1052,19 +1208,39 @@ void CalcApp::renderNum(Canvas &c, const ColorTheme &theme) {
         snprintf(gcdLine, sizeof(gcdLine), "GCD:%llu", static_cast<unsigned long long>(_gcdAB));
     }
 
-    c.drawText(26, 134, lcmLine, 2, cPrimary, 1);
-    c.drawTextRight(384, 134, fracLine, 2, cMid, 1);
-    c.drawText(26, 158, multLine, 2, cMid, 1);
-    c.drawTextRight(384, 158, gcdLine, 2, cPrimary, 1);
-    c.drawHLine(24, 178, 362, Canvas::rgbScaled(theme.primary, 55));
+    c.drawText(26, 132, lcmLine, 2, cPrimary, 1);
+    if (_valA != 0 && _valB != 0 && (_valB / _gcdAB) != 1) {
+        char numBuf[16];
+        char denBuf[16];
+        char decBuf[20];
+        uint64_t rn = _valA / _gcdAB;
+        uint64_t rd = _valB / _gcdAB;
+        snprintf(numBuf, sizeof(numBuf), "%llu", static_cast<unsigned long long>(rn));
+        snprintf(denBuf, sizeof(denBuf), "%llu", static_cast<unsigned long long>(rd));
+        formatDoubleClean(static_cast<double>(_valA) / static_cast<double>(_valB),
+                          decBuf, sizeof(decBuf));
+        char eqBuf[24];
+        snprintf(eqBuf, sizeof(eqBuf), "= %s", decBuf);
+        int scale = (strlen(numBuf) > 3 || strlen(denBuf) > 3) ? 1 : 2;
+        int fracW = stackedFracWidth(c, numBuf, denBuf, scale);
+        int eqW = c.measureText(eqBuf, 1, 1);
+        int x = 384 - (fracW + 6 + eqW);
+        drawStackedFrac(c, x, 148, numBuf, denBuf, scale, cMid);
+        c.drawText(x + fracW + 6, 142, eqBuf, 1, cMid, 1);
+    } else {
+        c.drawTextRight(384, 132, fracLine[0] ? fracLine : "A/B: --", 2, cMid, 1);
+    }
+    c.drawText(26, 168, multLine, 2, cMid, 1);
+    c.drawTextRight(384, 168, gcdLine, 2, cPrimary, 1);
+    c.drawHLine(24, 186, 362, Canvas::rgbScaled(theme.primary, 55));
 
     // 4 sub-tabs: COMMON | DIV A | DIV B | PRIME
     static const char *kSub[4] = {"COMMON", "DIV A", "DIV B", "PRIME"};
     for (int i = 0; i < 4; ++i) {
         int sx = 22 + i * 92;
         bool sel = (static_cast<int>(_numTab) == i);
-        c.fillChamferRect(sx, 184, 88, 26, 6, sel ? cPrimary : Canvas::rgbScaled(theme.primary, 14));
-        c.drawTextCentered(sx + 44, 193, kSub[i], 1, sel ? 0x0000 : cMid, 1);
+        c.fillChamferRect(sx, 192, 88, 26, 6, sel ? cPrimary : Canvas::rgbScaled(theme.primary, 14));
+        c.drawTextCentered(sx + 44, 201, kSub[i], 1, sel ? 0x0000 : cMid, 1);
     }
 
     // Sub-tab body (y = 218..274)
@@ -1074,9 +1250,9 @@ void CalcApp::renderNum(Canvas &c, const ColorTheme &theme) {
         snprintf(p1, sizeof(p1), "A:   %s", _primeA);
         snprintf(p2, sizeof(p2), "B:   %s", _primeB);
         snprintf(p3, sizeof(p3), "LCM: %s", _primeLcm);
-        c.drawText(26, 218, p1, 2, cPrimary, 1);
-        c.drawText(26, 238, p2, 2, cMid, 1);
-        c.drawText(26, 258, p3, 2, cDim, 1);
+        c.drawText(26, 226, p1, 2, cPrimary, 1);
+        c.drawText(26, 246, p2, 2, cMid, 1);
+        c.drawText(26, 266, p3, 2, cDim, 1);
     } else {
         const uint32_t *arr = _commonDivs;
         int count = _commonDivCount;
@@ -1092,15 +1268,15 @@ void CalcApp::renderNum(Canvas &c, const ColorTheme &theme) {
 
         char hdrBuf[32];
         snprintf(hdrBuf, sizeof(hdrBuf), "%s (%d):", hdr, count);
-        c.drawText(26, 216, hdrBuf, 1, cDim, 1);
+        c.drawText(26, 224, hdrBuf, 1, cDim, 1);
         if (_divTotalPages > 1) {
             char pgBuf[16];
             snprintf(pgBuf, sizeof(pgBuf), "PG %d/%d", _divPage + 1, _divTotalPages);
-            c.drawTextRight(384, 216, pgBuf, 1, cMid, 1);
+            c.drawTextRight(384, 224, pgBuf, 1, cMid, 1);
         }
 
         if (count == 0) {
-            c.drawText(26, 236, "NONE", 2, cDim, 1);
+            c.drawText(26, 244, "NONE", 2, cDim, 1);
         } else {
             int start = _divPage * perPage;
             int end = start + perPage;
@@ -1125,9 +1301,9 @@ void CalcApp::renderNum(Canvas &c, const ColorTheme &theme) {
                 }
                 strcat(curLine, item);
             }
-            c.drawText(26, 232, line1, 2, cPrimary, 1);
+            c.drawText(26, 240, line1, 2, cPrimary, 1);
             if (line2[0]) {
-                c.drawText(26, 254, line2, 2, cPrimary, 1);
+                c.drawText(26, 262, line2, 2, cPrimary, 1);
             }
         }
     }
