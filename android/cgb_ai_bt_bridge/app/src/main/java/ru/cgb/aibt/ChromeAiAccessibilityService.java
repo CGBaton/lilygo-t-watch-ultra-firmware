@@ -27,9 +27,9 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 
 /**
- * Sticky Chrome AI Mode session: type watch questions into the already-open
- * AI chat input, wait for a new answer, deliver to MainActivity for BLE A:.
- * Does not open a new search URL per question.
+ * Chrome Google Search → results tabs → «Режим ИИ»:
+ * type the watch question into the page search field (never the omnibox),
+ * submit, wait for results, tap the AI Mode chip, scrape the short top answer.
  */
 public class ChromeAiAccessibilityService extends AccessibilityService {
 
@@ -79,6 +79,57 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
      * Type {@code query} into the open Chrome AI Mode input and submit.
      * Returns false if no editable field / send control found.
      */
+    private interface BoolWork {
+        boolean run(ChromeAiAccessibilityService svc);
+    }
+
+    private static boolean runBool(BoolWork work, int timeoutSec) {
+        ChromeAiAccessibilityService svc = sInstance;
+        if (svc == null) return false;
+        final CountDownLatch done = new CountDownLatch(1);
+        final AtomicBoolean ok = new AtomicBoolean(false);
+        svc.pollHandler.post(() -> {
+            try {
+                ok.set(work.run(svc));
+            } catch (Exception ignored) {
+            } finally {
+                done.countDown();
+            }
+        });
+        try {
+            done.await(timeoutSec, TimeUnit.SECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+        return ok.get();
+    }
+
+    /** True if the Google page search field (not Chrome omnibox) is visible. */
+    public static boolean hasGoogleSearchField() {
+        return runBool(svc -> {
+            AccessibilityNodeInfo n = svc.findGoogleSearchFieldAnywhere();
+            if (n == null) return false;
+            n.recycle();
+            return true;
+        }, 3);
+    }
+
+    /** Type {@code query} into the Google search box and submit the search. */
+    public static boolean typeAndSubmitGoogleSearch(String query) {
+        if (TextUtils.isEmpty(query)) return false;
+        return runBool(svc -> svc.typeGoogleSearch(query.trim()), 12);
+    }
+
+    /** True on Google results: «Режим ИИ» tab is visible. Homepage has no such tab. */
+    public static boolean hasSearchResultsPage() {
+        return runBool(ChromeAiAccessibilityService::scanHasSearchResultsPage, 3);
+    }
+
+    /** Tap «Режим ИИ» / AI Mode in the search tabs row. */
+    public static boolean clickAiModeTab() {
+        return runBool(ChromeAiAccessibilityService::clickAiModeTabNow, 16);
+    }
+
     /** True if Chrome AI Mode composer (editable input) is visible. */
     public static boolean hasChatInput() {
         ChromeAiAccessibilityService svc = sInstance;
@@ -175,7 +226,7 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
             svc.pollHandler.removeCallbacks(svc.pollRunnable);
             svc.pollHandler.postDelayed(svc.pollRunnable, 700);
         }
-        MainActivity.onChromeCaptureProgress("жду новый ответ в чате");
+        MainActivity.onChromeCaptureProgress("жду ответ Режим ИИ");
     }
 
     public static void endCapture() {
@@ -463,6 +514,477 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
             }
         }
         return false;
+    }
+
+    private List<AccessibilityNodeInfo> googleUiRoots() {
+        List<AccessibilityNodeInfo> roots = new ArrayList<>();
+        boolean scannedWindows = false;
+        if (Build.VERSION.SDK_INT >= 21) {
+            List<AccessibilityWindowInfo> windows = getWindows();
+            if (windows != null) {
+                scannedWindows = true;
+                for (AccessibilityWindowInfo w : windows) {
+                    if (w == null) continue;
+                    AccessibilityNodeInfo r = w.getRoot();
+                    if (r == null) continue;
+                    CharSequence pkg = r.getPackageName();
+                    if (pkg != null && isGoogleUiPackage(pkg.toString())) {
+                        roots.add(r);
+                    } else {
+                        r.recycle();
+                    }
+                }
+            }
+        }
+        if (!scannedWindows || roots.isEmpty()) {
+            AccessibilityNodeInfo active = getRootInActiveWindow();
+            if (active != null) roots.add(active);
+        }
+        return roots;
+    }
+
+    private static void recycleAll(List<AccessibilityNodeInfo> nodes) {
+        if (nodes == null) return;
+        for (AccessibilityNodeInfo n : nodes) {
+            try { n.recycle(); } catch (Exception ignored) {}
+        }
+    }
+
+    private AccessibilityNodeInfo findGoogleSearchFieldAnywhere() {
+        List<AccessibilityNodeInfo> roots = googleUiRoots();
+        AccessibilityNodeInfo best = null;
+        int bestScore = Integer.MIN_VALUE;
+        try {
+            for (AccessibilityNodeInfo root : roots) {
+                List<AccessibilityNodeInfo> edits = new ArrayList<>();
+                collectEditables(root, edits);
+                for (AccessibilityNodeInfo n : edits) {
+                    int sc = scoreGoogleSearchBox(n);
+                    if (sc > bestScore) {
+                        if (best != null) best.recycle();
+                        best = AccessibilityNodeInfo.obtain(n);
+                        bestScore = sc;
+                    }
+                }
+                recycleAll(edits);
+            }
+        } finally {
+            recycleAll(roots);
+        }
+        if (bestScore < 25) {
+            if (best != null) best.recycle();
+            return null;
+        }
+        return best;
+    }
+
+    private static String nodeBlob(AccessibilityNodeInfo n) {
+        CharSequence h = null;
+        if (Build.VERSION.SDK_INT >= 26) h = n.getHintText();
+        CharSequence t = n.getText();
+        CharSequence d = n.getContentDescription();
+        String viewId = n.getViewIdResourceName() != null ? n.getViewIdResourceName() : "";
+        return ((h != null ? h : "") + " " + (t != null ? t : "") + " "
+                + (d != null ? d : "") + " " + viewId).toLowerCase(Locale.ROOT);
+    }
+
+    /** Chrome address / omnibox — never type the watch question here. */
+    private static boolean isChromeOmnibox(AccessibilityNodeInfo n) {
+        if (n == null) return true;
+        String viewId = n.getViewIdResourceName() != null
+                ? n.getViewIdResourceName().toLowerCase(Locale.ROOT) : "";
+        if (viewId.contains("url_bar") || viewId.contains("location_bar")
+                || viewId.contains("omnibox") || viewId.contains("search_box_text")
+                || viewId.contains("url_bar_container")) {
+            return true;
+        }
+        CharSequence cls = n.getClassName();
+        String c = cls != null ? cls.toString().toLowerCase(Locale.ROOT) : "";
+        if (c.contains("urlbar") || c.contains("omnibox")) return true;
+        String blob = nodeBlob(n);
+        return blobContainsAny(blob,
+                "search or type", "type web address", "type a url",
+                "поиск или введите", "введите запрос или url",
+                "найдите в google или", "search or type url",
+                "address bar", "адресная строка", "omnibox");
+    }
+
+    private static boolean inWebView(AccessibilityNodeInfo n) {
+        AccessibilityNodeInfo p = n.getParent();
+        int guard = 0;
+        while (p != null && guard++ < 14) {
+            CharSequence cls = p.getClassName();
+            if (cls != null && cls.toString().toLowerCase(Locale.ROOT).contains("webview")) {
+                p.recycle();
+                return true;
+            }
+            AccessibilityNodeInfo next = p.getParent();
+            p.recycle();
+            p = next;
+        }
+        if (p != null) p.recycle();
+        return false;
+    }
+
+    private static int scoreGoogleSearchBox(AccessibilityNodeInfo n) {
+        if (n == null || !isTextInput(n)) return -1000;
+        if (isChromeOmnibox(n)) return -1000;
+        String blob = nodeBlob(n);
+        if (blobContainsAny(blob,
+                "review", "feedback", "отзыв", "password", "location",
+                "ask anything", "спросите что угодно", "enter a prompt")) {
+            return -1000;
+        }
+        Rect r = new Rect();
+        n.getBoundsInScreen(r);
+        int wPx = Math.max(1, r.width());
+        int hPx = Math.max(1, r.height());
+        if (wPx < 140 || hPx < 32) return -1000;
+        // Native Chrome toolbar fields sit at the very top — skip them.
+        String viewId = n.getViewIdResourceName() != null
+                ? n.getViewIdResourceName().toLowerCase(Locale.ROOT) : "";
+        if (viewId.startsWith("com.android.chrome:id/") && r.top < 280) return -1000;
+
+        int sc = 10;
+        if (inWebView(n)) sc += 40;
+        if (blobContainsAny(blob,
+                "поиск в google", "search google", "google search",
+                "найти в google", "поиск google", "search with google")) {
+            sc += 50;
+        }
+        CharSequence pkg = n.getPackageName();
+        if (pkg != null && pkg.toString().contains("googlequicksearchbox")) sc += 25;
+        if (wPx > 300) sc += 15;
+        if (r.top > 160) sc += 10;
+        if (n.isFocused()) sc += 5;
+        return sc;
+    }
+
+    private boolean typeGoogleSearch(String query) {
+        AccessibilityNodeInfo input = findGoogleSearchFieldAnywhere();
+        if (input == null) {
+            MainActivity.onChromeCaptureProgress("нет поля поиска Google");
+            return false;
+        }
+        try {
+            input.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+            input.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+            try { Thread.sleep(220); } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+            AccessibilityNodeInfo live = findGoogleSearchFieldAnywhere();
+            if (live != null) {
+                input.recycle();
+                input = live;
+            }
+            if (isChromeOmnibox(input)) {
+                MainActivity.onChromeCaptureProgress("отказ: это адресная строка");
+                return false;
+            }
+            Bundle args = new Bundle();
+            args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, query);
+            boolean set = input.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+            if (!set) {
+                input.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+                set = input.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+            }
+            if (!set) {
+                MainActivity.onChromeCaptureProgress("не удалось вписать вопрос в поиск");
+                return false;
+            }
+            MainActivity.onChromeCaptureProgress("вопрос в поле поиска Google");
+            try { Thread.sleep(280); } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+            if (Build.VERSION.SDK_INT >= 30) {
+                input.performAction(
+                        AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId());
+            }
+            try { Thread.sleep(450); } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+            if (!scanHasSearchResultsPage()) {
+                clickGoogleSearchSubmit(input);
+                try { Thread.sleep(400); } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            MainActivity.onChromeCaptureProgress("поиск отправлен");
+            return true;
+        } finally {
+            input.recycle();
+        }
+    }
+
+    private boolean clickGoogleSearchSubmit(AccessibilityNodeInfo input) {
+        List<AccessibilityNodeInfo> roots = googleUiRoots();
+        try {
+            Rect in = new Rect();
+            if (input != null) input.getBoundsInScreen(in);
+            for (AccessibilityNodeInfo root : roots) {
+                List<AccessibilityNodeInfo> clicks = new ArrayList<>();
+                collectClickables(root, clicks);
+                AccessibilityNodeInfo best = null;
+                int bestDist = Integer.MAX_VALUE;
+                for (AccessibilityNodeInfo c : clicks) {
+                    String label = nodeBlob(c);
+                    boolean searchBtn = blobContainsAny(label,
+                            "поиск в google", "google search", "submit");
+                    if (!searchBtn) continue;
+                    if (blobContainsAny(label, "картинк", "images", "голос", "voice", "mic",
+                            "искусственн", "камер", "фото", "ai mode", "режим ии")) {
+                        continue;
+                    }
+                    Rect r = new Rect();
+                    c.getBoundsInScreen(r);
+                    int dist = Math.abs(r.centerY() - in.centerY())
+                            + Math.abs(r.centerX() - in.right);
+                    if (dist < bestDist) {
+                        if (best != null) best.recycle();
+                        best = AccessibilityNodeInfo.obtain(c);
+                        bestDist = dist;
+                    }
+                }
+                recycleAll(clicks);
+                if (best != null) {
+                    try {
+                        if (performClick(best) || gestureTapNode(best)) return true;
+                    } finally {
+                        best.recycle();
+                    }
+                }
+            }
+        } finally {
+            recycleAll(roots);
+        }
+        return false;
+    }
+
+    private boolean scanHasSearchResultsPage() {
+        AccessibilityNodeInfo chip = findAiModeChipAnywhere();
+        if (chip != null) {
+            chip.recycle();
+            return true;
+        }
+        List<AccessibilityNodeInfo> roots = googleUiRoots();
+        try {
+            for (AccessibilityNodeInfo root : roots) {
+                if (nodeTreeHasSearchUrl(root)) return true;
+            }
+            return false;
+        } finally {
+            recycleAll(roots);
+        }
+    }
+
+    private static boolean nodeTreeHasSearchUrl(AccessibilityNodeInfo node) {
+        if (node == null) return false;
+        String viewId = node.getViewIdResourceName() != null
+                ? node.getViewIdResourceName() : "";
+        if (viewId.contains("url_bar")) {
+            CharSequence t = node.getText();
+            String u = t != null ? t.toString().toLowerCase(Locale.ROOT) : "";
+            if (u.contains("/search") || u.contains("q=")) return true;
+        }
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo c = node.getChild(i);
+            if (c == null) continue;
+            try {
+                if (nodeTreeHasSearchUrl(c)) return true;
+            } finally {
+                c.recycle();
+            }
+        }
+        return false;
+    }
+
+    private boolean clickAiModeTabNow() {
+        for (int attempt = 0; attempt < 5; attempt++) {
+            AccessibilityNodeInfo chip = findAiModeChipAnywhere();
+            if (chip != null) {
+                try {
+                    boolean ok = performClick(chip) || gestureTapNode(chip);
+                    if (ok) {
+                        MainActivity.onChromeCaptureProgress("нажат Режим ИИ");
+                        return true;
+                    }
+                } finally {
+                    chip.recycle();
+                }
+            }
+            scrollSearchTabsForward();
+            try { Thread.sleep(350); } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        MainActivity.onChromeCaptureProgress("нет вкладки Режим ИИ");
+        return false;
+    }
+
+    private AccessibilityNodeInfo findAiModeChipAnywhere() {
+        List<AccessibilityNodeInfo> roots = googleUiRoots();
+        AccessibilityNodeInfo best = null;
+        int bestScore = Integer.MIN_VALUE;
+        int tabY = findSearchTabRowY(roots);
+        try {
+            for (AccessibilityNodeInfo root : roots) {
+                AccessibilityNodeInfo cand = findAiModeChip(root, tabY);
+                if (cand == null) continue;
+                int sc = 10;
+                Rect r = new Rect();
+                cand.getBoundsInScreen(r);
+                if (tabY > 0 && Math.abs(r.centerY() - tabY) < 80) sc += 40;
+                if (cand.isClickable()) sc += 10;
+                if (sc > bestScore) {
+                    if (best != null) best.recycle();
+                    best = cand;
+                    bestScore = sc;
+                } else {
+                    cand.recycle();
+                }
+            }
+        } finally {
+            recycleAll(roots);
+        }
+        return best;
+    }
+
+    private static int findSearchTabRowY(List<AccessibilityNodeInfo> roots) {
+        for (AccessibilityNodeInfo root : roots) {
+            int y = findLabelCenterY(root, "картинки", "images", "видео", "videos");
+            if (y > 0) return y;
+        }
+        return -1;
+    }
+
+    private static int findLabelCenterY(AccessibilityNodeInfo node, String... labels) {
+        if (node == null) return -1;
+        CharSequence t = node.getText();
+        CharSequence d = node.getContentDescription();
+        String blob = ((t != null ? t : "") + " " + (d != null ? d : ""))
+                .toLowerCase(Locale.ROOT).trim();
+        for (String lab : labels) {
+            if (blob.equals(lab) || blob.contains(lab)) {
+                Rect r = new Rect();
+                node.getBoundsInScreen(r);
+                if (r.height() > 0) return r.centerY();
+            }
+        }
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo c = node.getChild(i);
+            if (c == null) continue;
+            try {
+                int y = findLabelCenterY(c, labels);
+                if (y > 0) return y;
+            } finally {
+                c.recycle();
+            }
+        }
+        return -1;
+    }
+
+    private AccessibilityNodeInfo findAiModeChip(AccessibilityNodeInfo node, int tabY) {
+        if (node == null) return null;
+        CharSequence t = node.getText();
+        CharSequence d = node.getContentDescription();
+        String label = ((t != null ? t : "") + " " + (d != null ? d : ""))
+                .toLowerCase(Locale.ROOT).trim();
+        boolean match = (label.equals("режим ии") || label.equals("ai mode")
+                || label.equals("режим ai") || label.startsWith("режим ии ")
+                || label.startsWith("ai mode"))
+                && !label.contains("истори");
+        if (match) {
+            Rect r = new Rect();
+            node.getBoundsInScreen(r);
+            boolean nearTabs = tabY <= 0 || Math.abs(r.centerY() - tabY) < 120;
+            if (nearTabs && r.width() > 20 && r.height() > 16) {
+                AccessibilityNodeInfo clickable = AccessibilityNodeInfo.obtain(node);
+                AccessibilityNodeInfo walk = node.getParent();
+                int guard = 0;
+                while (walk != null && !clickable.isClickable() && guard++ < 4) {
+                    if (walk.isClickable()) {
+                        clickable.recycle();
+                        clickable = walk;
+                        walk = null;
+                        break;
+                    }
+                    AccessibilityNodeInfo next = walk.getParent();
+                    walk.recycle();
+                    walk = next;
+                }
+                if (walk != null) walk.recycle();
+                return clickable;
+            }
+        }
+        AccessibilityNodeInfo best = null;
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo c = node.getChild(i);
+            if (c == null) continue;
+            try {
+                AccessibilityNodeInfo found = findAiModeChip(c, tabY);
+                if (found != null) {
+                    if (best != null) best.recycle();
+                    best = found;
+                }
+            } finally {
+                c.recycle();
+            }
+        }
+        return best;
+    }
+
+    private void scrollSearchTabsForward() {
+        List<AccessibilityNodeInfo> roots = googleUiRoots();
+        try {
+            for (AccessibilityNodeInfo root : roots) {
+                AccessibilityNodeInfo tab = findNodeByExactish(root, "картинки", "images", "видео");
+                if (tab == null) continue;
+                try {
+                    AccessibilityNodeInfo walk = tab.getParent();
+                    int guard = 0;
+                    while (walk != null && guard++ < 6) {
+                        if (walk.isScrollable()) {
+                            walk.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
+                            walk.recycle();
+                            return;
+                        }
+                        AccessibilityNodeInfo next = walk.getParent();
+                        walk.recycle();
+                        walk = next;
+                    }
+                    if (walk != null) walk.recycle();
+                } finally {
+                    tab.recycle();
+                }
+            }
+        } finally {
+            recycleAll(roots);
+        }
+    }
+
+    private static AccessibilityNodeInfo findNodeByExactish(AccessibilityNodeInfo node, String... labels) {
+        if (node == null) return null;
+        CharSequence t = node.getText();
+        CharSequence d = node.getContentDescription();
+        String blob = ((t != null ? t : "") + " " + (d != null ? d : ""))
+                .toLowerCase(Locale.ROOT).trim();
+        for (String lab : labels) {
+            if (blob.equals(lab) || blob.contains(lab)) {
+                return AccessibilityNodeInfo.obtain(node);
+            }
+        }
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo c = node.getChild(i);
+            if (c == null) continue;
+            try {
+                AccessibilityNodeInfo found = findNodeByExactish(c, labels);
+                if (found != null) return found;
+            } finally {
+                c.recycle();
+            }
+        }
+        return null;
     }
 
     /**
@@ -1232,7 +1754,9 @@ public class ChromeAiAccessibilityService extends AccessibilityService {
         if (l.contains("sign in") || l.contains("войти") || l.contains("аккаунт")) return true;
         if (l.contains("tools") || l.contains("инструмент") || l.contains("фильтр")) return true;
         if (l.contains("all results") || l.contains("все результаты") || l.contains("изображен")
-                || l.contains("видео") || l.contains("новост") || l.contains("shopping")) {
+                || l.contains("картинк") || l.contains("видео") || l.contains("новост")
+                || l.contains("покупк") || l.contains("shopping") || l.contains("images")
+                || l.contains("videos")) {
             return true;
         }
         if (l.contains("поделиться") || l.contains("share") || l.contains("копировать")

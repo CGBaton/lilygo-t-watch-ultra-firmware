@@ -74,8 +74,8 @@ import java.util.regex.Pattern;
 
 /**
  * Companion: BLE AI only (CGB-AI NUS). SoftAP CGB-WATCH is Notes photos on the watch —
- * not used by this AI path. Watch notifies Q:&lt;text&gt;\n ; phone opens Chrome «Режим ИИ»
- * (google.com/search?udm=50) and forwards that answer over BLE.
+ * not used by this AI path. Watch notifies Q:&lt;text&gt;\n ; phone opens Chrome Google Search,
+ * types the query in the page search field, taps «Режим ИИ», and forwards that answer over BLE.
  */
 public class MainActivity extends AppCompatActivity {
 
@@ -100,7 +100,7 @@ public class MainActivity extends AppCompatActivity {
     private static final int BLE_CHUNK_BYTES = 72;
     /** Max UTF-8 bytes of answer text per A: line (watch reassembles lines). */
     private static final int A_LINE_PAYLOAD = 96;
-    /** Google Search AI Mode (Chrome «Режим ИИ»). */
+    /** Google Search then «Режим ИИ» tab — never open udm=50 first. */
     private static final long CHROME_AI_WAIT_MS = 120000;
     private static final long CLIP_POLL_MS = 600;
 
@@ -111,7 +111,7 @@ public class MainActivity extends AppCompatActivity {
     private static volatile boolean sChromeDelivered;
     private final AtomicInteger askBusy = new AtomicInteger(0);
     private volatile String pendingWatchQuery = null;
-    /** App has opened / found one Chrome AI Mode chat to reuse. */
+    /** Last Google Search → Режим ИИ ask completed a page flow. */
     private boolean stickySessionArmed;
 
     private TextView statusText;
@@ -237,8 +237,8 @@ public class MainActivity extends AppCompatActivity {
         if (btnOpenAiMode != null) {
             btnOpenAiMode.setOnClickListener(v -> {
                 stickySessionArmed = false;
-                openChromeAiModeBlank();
-                setStatus("открываю Режим ИИ…");
+                openChromeGoogleHome();
+                setStatus("открываю Google поиск…");
             });
         }
         if (btnSessionReady != null) {
@@ -254,11 +254,11 @@ public class MainActivity extends AppCompatActivity {
 
         stickySessionArmed = false;
         setStatus(isOurA11yEnabled()
-                ? "слушаю часы · чат ИИ откроется сам"
+                ? "слушаю часы · Google поиск откроется сам"
                 : "включите CGB AI в спец. возможностях");
         log("1) Включите службу CGB AI");
-        log("2) Вопрос с часов → приложение само откроет один чат Режим ИИ");
-        log("3) Дальше все вопросы идут в этот же чат (без нового поиска)");
+        log("2) Вопрос с часов → Chrome → поле поиска Google (не адресная строка)");
+        log("3) После выдачи нажимается вкладка Режим ИИ, ответ уходит на часы");
         ensureNotificationPermission();
         refreshA11yStatus();
         refreshDebugLine();
@@ -465,7 +465,7 @@ public class MainActivity extends AppCompatActivity {
         boolean overlay = Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(this);
         String line = "a11y=" + (a11y ? "ON" : "OFF")
                 + (alive ? "+live" : "")
-                + "  chat=" + (stickySessionArmed ? "READY" : "need")
+                + "  search=" + (stickySessionArmed ? "READY" : "need")
                 + "  clip=" + lastClipLen
                 + "  ble=" + (connected ? (notifyReady ? "ready" : "gatt") : "off")
                 + "  send=" + lastBleSend
@@ -1257,15 +1257,15 @@ public class MainActivity extends AppCompatActivity {
             enqueueWatchQuestion(next);
         } else {
             ui.post(() -> setStatus(connected && notifyReady
-                    ? "слушаю часы · чат ИИ готов"
+                    ? "слушаю часы · Google поиск готов"
                     : "Ожидание"));
         }
     }
 
-    /** Open blank AI Mode page once (no query → no confirm dialog for a question). */
-    private void openChromeAiModeBlank() {
+    /** Open the normal Google homepage in Chrome — not AI Mode / udm=50. */
+    private void openChromeGoogleHome() {
         try {
-            String url = "https://www.google.com/search?udm=50&hl=ru";
+            String url = "https://www.google.com/?hl=ru";
             Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
             String[] pkgs = {
@@ -1281,72 +1281,80 @@ public class MainActivity extends AppCompatActivity {
                     p.setPackage(pkg);
                     startActivity(p);
                     launched = true;
-                    log("авто-открыт Режим ИИ: " + pkg);
+                    log("открыт Google поиск: " + pkg);
                     break;
                 } catch (Exception ignored) {
                 }
             }
             if (!launched) startActivity(intent);
         } catch (Exception e) {
-            log("open AI Mode: " + e.getMessage());
+            log("open Google: " + e.getMessage());
         }
     }
 
-    /**
-     * Ensure one Chrome AI Mode chat is open with a visible composer.
-     * Opens AI Mode at most once per session; subsequent asks reuse it.
-     */
-    private void ensureStickyAiChat() throws Exception {
-        // If the real AI composer is already on screen — never reopen a blank Mode page.
-        if (ChromeAiAccessibilityService.hasChatInput()) {
-            stickySessionArmed = true;
-            return;
-        }
-        if (stickySessionArmed) {
-            // Session was used before: just bring Chrome forward and wait for composer.
-            bringChromeToFront();
-            ChromeAiAccessibilityService.tryActivateAiModeUi();
-            long softDeadline = System.currentTimeMillis() + 8000;
-            while (System.currentTimeMillis() < softDeadline) {
-                if (ChromeAiAccessibilityService.hasChatInput()) return;
-                try { Thread.sleep(500); } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
-                ChromeAiAccessibilityService.tryActivateAiModeUi();
-            }
-            // Fall through to open only if composer truly gone.
-        }
-
-        ui.post(() -> setStatus("открываю Режим ИИ…"));
-        ui.post(this::openChromeAiModeBlank);
+    /** Wait until the Google page search field is visible. Never uses the omnibox. */
+    private void waitForGoogleSearchField() throws Exception {
+        ui.post(() -> setStatus("открываю Google поиск…"));
+        ui.post(this::openChromeGoogleHome);
         try { Thread.sleep(1800); } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
         }
-
         long deadline = System.currentTimeMillis() + 28000;
         while (System.currentTimeMillis() < deadline) {
-            bringChromeToFront();
-            ChromeAiAccessibilityService.tryActivateAiModeUi();
-            if (ChromeAiAccessibilityService.hasChatInput()) {
-                stickySessionArmed = true;
+            if (ChromeAiAccessibilityService.hasGoogleSearchField()) {
                 ui.post(() -> {
-                    setStatus("чат ИИ открыт");
-                    log("sticky chat: composer найден");
+                    setStatus("поле поиска Google найдено");
+                    log("Google search field ready");
                     refreshDebugLine();
                 });
-                try { Thread.sleep(400); } catch (InterruptedException ie) {
+                try { Thread.sleep(300); } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                 }
                 return;
             }
-            ui.post(() -> setStatus("жду поле ввода чата ИИ…"));
-            try { Thread.sleep(900); } catch (InterruptedException ie) {
+            ui.post(() -> setStatus("жду поле поиска Google…"));
+            try { Thread.sleep(700); } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
                 break;
             }
         }
-        throw new Exception("не удалось открыть чат Режим ИИ в Chrome");
+        throw new Exception("не найдено поле поиска Google — не адресная строка Chrome");
+    }
+
+    private void waitForSearchResults() throws Exception {
+        ui.post(() -> setStatus("жду выдачу Google…"));
+        long deadline = System.currentTimeMillis() + 22000;
+        while (System.currentTimeMillis() < deadline) {
+            if (ChromeAiAccessibilityService.hasSearchResultsPage()) {
+                try { Thread.sleep(500); } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                return;
+            }
+            try { Thread.sleep(500); } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        throw new Exception("выдача Google не загрузилась");
+    }
+
+    private void tapAiModeTab() throws Exception {
+        ui.post(() -> setStatus("нажимаю Режим ИИ…"));
+        long deadline = System.currentTimeMillis() + 16000;
+        while (System.currentTimeMillis() < deadline) {
+            if (ChromeAiAccessibilityService.clickAiModeTab()) {
+                try { Thread.sleep(900); } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                return;
+            }
+            try { Thread.sleep(600); } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        throw new Exception("не удалось нажать вкладку Режим ИИ");
     }
 
     private void handleQuestion(String query) {
@@ -1476,15 +1484,15 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * App opens one Chrome AI Mode chat (if needed), types into that same chat,
-     * waits for a new answer, delivers over BLE. No new search URL per question.
+     * Chrome → Google search field → submit → wait results → tap «Режим ИИ»
+     * → scrape short top answer → BLE. Never opens udm=50 first.
      */
     private String askChromeAiMode(String query) throws Exception {
         ui.post(() -> {
             refreshA11yStatus();
-            setStatus("пишу в чат Chrome…");
-            answerText.setText("…вопрос в чат ИИ…");
-            log("В чат ИИ: " + truncate(query, 80));
+            setStatus("пишу в поиск Google…");
+            answerText.setText("…вопрос в поиск Google…");
+            log("В поиск Google: " + truncate(query, 80));
         });
 
         if (!isOurA11yEnabled()) {
@@ -1516,33 +1524,23 @@ public class MainActivity extends AppCompatActivity {
             }
         });
 
-        // Open AI Mode only if composer missing; reuse sticky chat otherwise.
-        ensureStickyAiChat();
-        bringChromeToFront();
+        waitForGoogleSearchField();
 
-        boolean typed = ChromeAiAccessibilityService.submitToOpenChat(query);
+        boolean typed = ChromeAiAccessibilityService.typeAndSubmitGoogleSearch(query);
         if (!typed) {
-            // Retry in the same chat: refocus AI Mode UI, do NOT blank-reopen yet.
-            log("повтор ввода в тот же чат…");
-            bringChromeToFront();
-            ChromeAiAccessibilityService.tryActivateAiModeUi();
+            log("повтор ввода в поле поиска Google…");
             try { Thread.sleep(700); } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
             }
-            typed = ChromeAiAccessibilityService.submitToOpenChat(query);
-        }
-        if (!typed && !ChromeAiAccessibilityService.hasChatInput()) {
-            // Composer really gone — reopen once.
-            log("composer пропал — переоткрываю Режим ИИ");
-            stickySessionArmed = false;
-            ensureStickyAiChat();
-            typed = ChromeAiAccessibilityService.submitToOpenChat(query);
+            typed = ChromeAiAccessibilityService.typeAndSubmitGoogleSearch(query);
         }
         if (!typed) {
-            throw new Exception("не удалось отправить вопрос в чат Режим ИИ");
+            throw new Exception("не удалось вписать вопрос в поле поиска Google");
         }
+        waitForSearchResults();
+        tapAiModeTab();
         stickySessionArmed = true;
-        ui.post(() -> setStatus("жду новый ответ в чате"));
+        ui.post(() -> setStatus("жду ответ Режим ИИ"));
         ChromeAiAccessibilityService.beginCapture(query);
 
         try {
@@ -1558,7 +1556,7 @@ public class MainActivity extends AppCompatActivity {
                     final String snap = best;
                     ui.post(() -> setStatus("читаю ответ · " + snap.length() + " симв."));
                 } else {
-                    ui.post(() -> setStatus("жду новый ответ в чате"));
+                    ui.post(() -> setStatus("жду ответ Режим ИИ"));
                 }
             }
         } finally {
@@ -1581,11 +1579,11 @@ public class MainActivity extends AppCompatActivity {
         }
         if (TextUtils.isEmpty(ans)) {
             throw new Exception(
-                    "нет нового ответа в чате — проверьте Chrome ИИ на экране");
+                    "нет ответа Режим ИИ — проверьте Chrome на экране");
         }
         ui.post(() -> {
             setStatus("ответ пойман");
-            log("источник: sticky-chat");
+            log("источник: google-search → Режим ИИ");
         });
         // Chrome AI Mode: short top lead only (not long bottom detail).
         return cleanupLlmLead(ans);
